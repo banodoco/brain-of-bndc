@@ -917,6 +917,13 @@ class DatabaseHandler:
             )
         )
 
+    def get_top_creation_scan_page(self, checkpoint=None, guild_id=None, channel_ids=None, limit=200):
+        if not self.storage_handler:
+            raise RuntimeError("Storage handler not initialized")
+        return self._run_async_in_thread(
+            self.storage_handler.get_top_creation_scan_page(checkpoint, guild_id, channel_ids, limit)
+        )
+
     def get_archived_messages_for_window(
         self,
         guild_id: Optional[int],
@@ -1083,13 +1090,23 @@ class DatabaseHandler:
     def get_live_top_creation_post_by_duplicate_key(self, duplicate_key: str, guild_id: Optional[int] = None, environment: str = 'prod') -> Optional[Dict[str, Any]]:
         """Look up a previously posted top-creations post by duplicate key for dedupe."""
         if not self.storage_handler:
-            return None
+            raise RuntimeError("top-creations dedupe storage unavailable")
         return self._run_async_in_thread(self.storage_handler.get_live_top_creation_post_by_duplicate_key(environment, duplicate_key))
+
+    def reserve_live_top_creation_post(self, reservation: Dict[str, Any], environment: str = 'prod') -> Optional[Dict[str, Any]]:
+        if not self.storage_handler or not self._live_write_allowed(reservation.get('guild_id')):
+            raise RuntimeError("top-creations reservation storage unavailable")
+        return self._run_async_in_thread(self.storage_handler.reserve_live_top_creation_post(reservation, environment))
+
+    def update_live_top_creation_reservation(self, reservation_id: str, updates: Dict[str, Any], guild_id: Optional[int] = None) -> Dict[str, Any]:
+        if not self.storage_handler or not self._live_write_allowed(guild_id):
+            raise RuntimeError("top-creations reservation storage unavailable")
+        return self._run_async_in_thread(self.storage_handler.update_live_top_creation_reservation(reservation_id, updates))
 
     def get_live_top_creation_checkpoint(self, checkpoint_key: str, environment: str = 'prod') -> Optional[Dict[str, Any]]:
         """Read an independent top-creations checkpoint."""
         if not self.storage_handler:
-            return None
+            raise RuntimeError("top-creations checkpoint storage unavailable")
         return self._run_async_in_thread(self.storage_handler.get_live_top_creation_checkpoint(checkpoint_key, environment=environment))
 
     def upsert_live_top_creation_checkpoint(self, checkpoint: Dict[str, Any], environment: str = 'prod') -> Optional[Dict[str, Any]]:

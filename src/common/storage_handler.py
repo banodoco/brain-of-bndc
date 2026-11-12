@@ -1931,6 +1931,45 @@ class StorageHandler:
             logger.error(f"Error fetching archived messages after checkpoint: {e}", exc_info=True)
             return []
 
+    async def get_top_creation_scan_page(
+        self, checkpoint=None, guild_id=None, channel_ids=None, limit=200,
+    ):
+        """Read a stable ID-ordered page, retaining filtered rows as cursor markers."""
+        if not self.supabase_client:
+            raise RuntimeError("Supabase client not initialized")
+        checkpoint = checkpoint or {}
+        query = (self.supabase_client.table('discord_messages').select('*')
+                 .eq('is_deleted', False).order('message_id').limit(max(1, int(limit))))
+        if guild_id is not None:
+            query = query.eq('guild_id', guild_id)
+        if channel_ids:
+            query = query.in_('channel_id', channel_ids)
+        cutover_id = (checkpoint.get('state') or {}).get('cutover_message_id')
+        if cutover_id is not None:
+            query = query.gt('message_id', int(cutover_id))
+        if checkpoint.get('last_message_id') is not None:
+            query = query.gt('message_id', checkpoint['last_message_id'])
+        elif checkpoint.get('last_message_created_at'):
+            query = query.gt('created_at', checkpoint['last_message_created_at'])
+        else:
+            raise ValueError('top-creation scan requires a bounded cursor')
+        result = await asyncio.to_thread(query.execute)
+        rows = result.data or []
+        if not rows:
+            return []
+        # The NSFW filter must not remove pagination progress: use inert
+        # markers for excluded rows, never their content or attachments.
+        safe_rows = await self._attach_channel_context_and_filter_nsfw(
+            [dict(row) for row in rows], strict=True,
+        )
+        safe_by_id = {row['message_id']: row for row in safe_rows}
+        author_ids = sorted({row.get('author_id') for row in safe_rows if row.get('author_id') is not None})
+        snapshots = await self.get_author_context_snapshots(author_ids, guild_id=guild_id)
+        for row in safe_rows:
+            row['author_context_snapshot'] = snapshots.get(row.get('author_id'), {})
+        return [safe_by_id.get(row['message_id'], {'message_id': row['message_id'],
+                'created_at': row.get('created_at')}) for row in rows]
+
     async def get_archived_messages_for_window(
         self,
         guild_id: Optional[int],
@@ -2032,11 +2071,11 @@ class StorageHandler:
             logger.error(f"Error fetching archived message id before timestamp: {e}", exc_info=True)
             return None
 
-    async def _attach_channel_context_and_filter_nsfw(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    async def _attach_channel_context_and_filter_nsfw(self, messages: List[Dict[str, Any]], *, strict: bool = False) -> List[Dict[str, Any]]:
         """Attach channel names and remove NSFW channels from live-editor source messages."""
         channel_ids = sorted({msg.get('channel_id') for msg in messages if msg.get('channel_id') is not None})
         if not channel_ids or not self.supabase_client:
-            return messages
+            return [] if strict else messages
 
         try:
             channel_result = await asyncio.to_thread(
@@ -2052,11 +2091,15 @@ class StorageHandler:
             }
         except Exception as e:
             logger.warning("Could not attach channel context for live-editor messages: %s", e, exc_info=True)
+            if strict:
+                raise
             return messages
 
         filtered: List[Dict[str, Any]] = []
         for msg in messages:
             channel = channels.get(str(msg.get('channel_id'))) or {}
+            if strict and not channel:
+                continue
             channel_name = str(channel.get('channel_name') or msg.get('channel_name') or '')
             is_nsfw = bool(channel.get('nsfw')) or 'nsfw' in channel_name.lower()
             if is_nsfw:
@@ -2626,7 +2669,7 @@ class StorageHandler:
     async def get_live_top_creation_post_by_duplicate_key(self, environment: str, duplicate_key: str) -> Optional[Dict[str, Any]]:
         """Check if a top-creation post with this duplicate_key already exists (for pre-publish dedupe)."""
         if not self.supabase_client or not duplicate_key:
-            return None
+            raise RuntimeError("top-creations dedupe storage unavailable")
         try:
             result = await asyncio.to_thread(
                 self.supabase_client.table('live_top_creation_posts')
@@ -2641,12 +2684,34 @@ class StorageHandler:
             return result.data[0] if result.data else None
         except Exception as e:
             logger.error(f"Error looking up top-creation post by duplicate key {duplicate_key}: {e}", exc_info=True)
-            return None
+            raise RuntimeError("top-creations dedupe lookup failed") from e
+
+    async def reserve_live_top_creation_post(self, reservation: Dict[str, Any], environment: str = 'prod') -> Optional[Dict[str, Any]]:
+        """Atomically claim a key; a conflict leaves the prior reservation untouched."""
+        if not self.supabase_client:
+            raise RuntimeError("top-creations reservation storage unavailable")
+        payload = {**reservation, 'environment': environment}
+        result = await asyncio.to_thread(
+            self.supabase_client.table('live_top_creation_reservations')
+            .upsert(payload, on_conflict='environment,duplicate_key', ignore_duplicates=True)
+            .execute
+        )
+        return result.data[0] if result.data else None
+
+    async def update_live_top_creation_reservation(self, reservation_id: str, updates: Dict[str, Any]) -> Dict[str, Any]:
+        if not self.supabase_client:
+            raise RuntimeError("top-creations reservation storage unavailable")
+        result = await asyncio.to_thread(
+            self.supabase_client.table('live_top_creation_reservations').update(updates)
+            .eq('reservation_id', reservation_id).execute
+        )
+        if not result.data:
+            raise RuntimeError("top-creations reservation update returned no row")
+        return result.data[0]
 
     async def get_live_top_creation_checkpoint(self, checkpoint_key: str, environment: str = 'prod') -> Optional[Dict[str, Any]]:
         if not self.supabase_client:
-            logger.error("Supabase client not initialized")
-            return None
+            raise RuntimeError("top-creations checkpoint storage unavailable")
         try:
             result = await asyncio.to_thread(
                 self.supabase_client.table('live_top_creation_checkpoints')
@@ -2659,7 +2724,7 @@ class StorageHandler:
             return result.data[0] if result.data else None
         except Exception as e:
             logger.error(f"Error reading top-creations checkpoint {checkpoint_key}: {e}", exc_info=True)
-            return None
+            raise RuntimeError("top-creations checkpoint lookup failed") from e
 
     async def upsert_live_top_creation_checkpoint(self, checkpoint: Dict[str, Any], environment: str = 'prod') -> Optional[Dict[str, Any]]:
         return await self._upsert_live_row('live_top_creation_checkpoints', {

@@ -13,6 +13,7 @@ from collections import Counter
 from datetime import datetime, timezone
 from datetime import timedelta
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 import discord
 
@@ -42,6 +43,7 @@ class LiveTopCreations:
     """Find, post, checkpoint, and audit top creations without daily summaries."""
 
     DEFAULT_MAX_MESSAGES = 300
+    DEFAULT_SCAN_BUDGET = 10000
     MAX_POSTS_SAFETY_BELT = 50
     DISCORD_MESSAGE_LIMIT = 2000
     VIDEO_EXTENSIONS = (".mp4", ".mov", ".webm")
@@ -104,59 +106,13 @@ class LiveTopCreations:
             if not checkpoint.get("last_message_created_at") and checkpoint.get("last_source_created_at"):
                 checkpoint["last_message_created_at"] = checkpoint["last_source_created_at"]
 
-        # Re-anchor STALE checkpoints: a checkpoint whose cursor predates the lookback
-        # window (e.g. a legacy top-gens checkpoint left pointing at 2023) would make
-        # get_archived_messages_after_checkpoint scan years of archived messages and
-        # post old content. Treat it as missing so the synthesis below anchors at
-        # now - lookback.
-        if checkpoint is not None:
-            # BLOCKER hardening: a checkpoint with NO usable cursor (empty {}, state-only,
-            # or a bare last_source_id with neither message-id nor timestamp) makes the
-            # storage query apply NO filter and return the OLDEST archived rows — the same
-            # fail-open that surfaced 2023 content. Treat any cursor-less checkpoint as
-            # missing so we synthesize a fresh lookback.
-            has_usable_cursor = (
-                checkpoint.get("last_message_id") is not None
-                or checkpoint.get("last_source_message_id") is not None
-                or bool(checkpoint.get("last_message_created_at") or checkpoint.get("last_source_created_at"))
-            )
-            if not has_usable_cursor:
-                self.logger.info(
-                    "[LiveTopCreations] %s: checkpoint has no usable cursor; re-anchoring",
-                    "dev" if self.environment == "dev" else "prod",
-                )
-                checkpoint = None
-            else:
-                stale_lookback = (
-                    max(1, int(self.dry_run_lookback_hours or 6))
-                    if self.environment == "dev"
-                    else max(1, self._env_int("LIVE_TOP_CREATIONS_COLD_START_LOOKBACK_HOURS", 48))
-                )
-                cursor_created = (
-                    checkpoint.get("last_source_created_at")
-                    or checkpoint.get("last_message_created_at")
-                )
-                # Only re-anchor when we have a cursor TIMESTAMP that predates the
-                # lookback. A message-id-only cursor (no timestamp) is a valid cursor
-                # and must be left untouched — re-anchoring it would lose dedupe state.
-                if cursor_created:
-                    cursor_dt = None
-                    try:
-                        cursor_dt = datetime.fromisoformat(str(cursor_created).replace("Z", "+00:00"))
-                        if cursor_dt.tzinfo is None:
-                            # naive timestamp (no tz) — treat as UTC to avoid a
-                            # naive-vs-aware TypeError on the comparison below.
-                            cursor_dt = cursor_dt.replace(tzinfo=timezone.utc)
-                    except ValueError:
-                        cursor_dt = None
-                    if cursor_dt is None or cursor_dt < datetime.now(timezone.utc) - timedelta(hours=stale_lookback):
-                        self.logger.info(
-                            "[LiveTopCreations] %s: stale checkpoint cursor (%s) older than %sh lookback; re-anchoring",
-                            "dev" if self.environment == "dev" else "prod",
-                            cursor_created,
-                            stale_lookback,
-                        )
-                        checkpoint = None
+        # A valid cursor is durable backlog, even if it is old.  Dropping it
+        # would silently skip work and lose the checkpoint's dedupe state.
+        if checkpoint is not None and not (
+            checkpoint.get("last_message_id") is not None
+            or checkpoint.get("last_message_created_at")
+        ):
+            checkpoint = None
 
         # Synthesize an initial checkpoint if none exists (dev AND prod) or the
         # existing one was stale. A missing/stale checkpoint would otherwise make
@@ -204,17 +160,56 @@ class LiveTopCreations:
 
         run_id = run["top_creation_run_id"]
         try:
-            messages = await self._call_db(
-                self.db.get_archived_messages_after_checkpoint,
-                checkpoint,
-                guild_id,
-                None,
-                self.max_messages,
-            )
+            scan_page = getattr(self.db, "get_top_creation_scan_page", None)
+            messages = []
+            sweep_complete = False
+            if scan_page is None:
+                # Compatibility with older test doubles and integrations.
+                messages = await self._call_db(
+                    self.db.get_archived_messages_after_checkpoint,
+                    checkpoint, guild_id, None, self.max_messages,
+                )
+            else:
+                # max_messages is the page size, not a limit on an entire run.
+                # Bound the total work while keeping up with normal archive traffic.
+                budget = max(1, self._env_int("LIVE_TOP_CREATIONS_SCAN_BUDGET", self.DEFAULT_SCAN_BUDGET))
+                page_size = max(1, min(int(self.max_messages), 1000))
+                page_cursor = dict(checkpoint)
+                while len(messages) < budget:
+                    limit = min(page_size, budget - len(messages))
+                    page = await self._call_db(scan_page, page_cursor, guild_id, None, limit)
+                    if not page:
+                        sweep_complete = True
+                        break
+                    ids = [int(row["message_id"]) for row in page]
+                    previous = page_cursor.get("last_message_id")
+                    if ids != sorted(set(ids)) or (previous is not None and ids[0] <= int(previous)):
+                        raise RuntimeError("top-creations scan returned an invalid page cursor")
+                    messages.extend(page)
+                    page_cursor = {"last_message_id": ids[-1]}
+                    if len(page) < limit:
+                        sweep_complete = True
+                        break
+            if not messages and hasattr(self.db, "get_top_creation_scan_page"):
+                # End of a sweep: start a new bounded reconsideration window.
+                # Existing backlog is always drained before moving this anchor.
+                lookback = max(1, self._env_int("LIVE_TOP_CREATIONS_COLD_START_LOOKBACK_HOURS", 48))
+                if self.environment == "dev":
+                    lookback = max(1, int(self.dry_run_lookback_hours or 6))
+                checkpoint = await self._call_db(
+                    self.db.upsert_live_top_creation_checkpoint,
+                    {"checkpoint_key": checkpoint_key, "guild_id": guild_id,
+                     "channel_id": live_channel_id, "last_source_id": None,
+                     "last_source_message_id": None,
+                     "last_source_created_at": (datetime.now(timezone.utc) - timedelta(hours=lookback)).isoformat(),
+                     "last_run_id": run_id, "state": checkpoint.get("state") or {}},
+                    environment=self.environment,
+                ) or checkpoint
             candidates = self._select_candidates(messages, guild_id, art_channel_id)
             posted_keys = set(((checkpoint or {}).get("state") or {}).get("posted_duplicate_keys") or [])
             pending = [candidate for candidate in candidates if candidate["duplicate_key"] not in posted_keys]
             skipped_count = len(candidates) - len(pending)
+            pending.sort(key=lambda candidate: int(candidate["source_message_id"]))
 
             if not pending:
                 checkpoint_after = await self._write_checkpoint(
@@ -226,7 +221,10 @@ class LiveTopCreations:
                     posted_keys,
                     "skipped",
                     skipped_count=skipped_count,
+                    prior_state=checkpoint.get("state") or {},
                 )
+                if messages and sweep_complete and checkpoint_after:
+                    checkpoint_after = await self._reset_scan_checkpoint(checkpoint_after, run_id)
                 await self._call_db(
                     self.db.update_live_top_creation_run,
                     run_id,
@@ -265,34 +263,28 @@ class LiveTopCreations:
             channel = await self._resolve_channel(live_channel_id)
             posts: List[Dict[str, Any]] = []
             db_skip_count = 0
+            unresolved_keys: List[str] = []
             processed_candidates: List[Dict[str, Any]] = []
             for candidate in pending[: LiveTopCreations.MAX_POSTS_SAFETY_BELT]:
                 processed_candidates.append(candidate)
                 post = await self._publish_candidate(channel, candidate, run_id, guild_id, live_channel_id)
+                if post.get("status") == "unresolved_reservation":
+                    unresolved_keys.append(candidate["duplicate_key"])
+                    continue
                 if post.get("status") == "skipped_duplicate":
                     db_skip_count += 1
+                    posted_keys.add(candidate["duplicate_key"])
                     continue
                 posts.append(post)
                 posted_keys.add(candidate["duplicate_key"])
 
-            # Advance the cursor only to the newest message that is NOT an
-            # unprocessed overflow candidate. When more candidates were pending
-            # than the safety belt allows, the overflow (pending[50:]) must remain
-            # eligible next run regardless of age/reaction ordering — anchoring on
-            # the whole batch's newest message would skip it forever, and anchoring
-            # on only the processed subset would drop an older, lower-reaction
-            # overflow candidate that falls behind the processed cursor.
+            # Only advance across the contiguous prefix before the oldest
+            # unprocessed candidate. Candidates are ranked by reaction count,
+            # so advancing to the newest processed item can skip older overflow.
             checkpoint_messages = messages
             if len(pending) > LiveTopCreations.MAX_POSTS_SAFETY_BELT:
-                overflow_ids = {
-                    pending[index]["source_message_id"]
-                    for index in range(LiveTopCreations.MAX_POSTS_SAFETY_BELT, len(pending))
-                    if pending[index].get("source_message_id") is not None
-                }
-                checkpoint_messages = [
-                    message for message in messages
-                    if message.get("message_id") not in overflow_ids
-                ]
+                first_overflow = min(int(c["source_message_id"]) for c in pending[LiveTopCreations.MAX_POSTS_SAFETY_BELT:])
+                checkpoint_messages = [m for m in messages if int(m["message_id"]) < first_overflow]
 
             checkpoint_after = await self._write_checkpoint(
                 checkpoint_key,
@@ -303,7 +295,10 @@ class LiveTopCreations:
                 posted_keys,
                 "completed",
                 skipped_count=skipped_count,
+                prior_state=checkpoint.get("state") or {},
             )
+            if sweep_complete and len(pending) <= LiveTopCreations.MAX_POSTS_SAFETY_BELT and checkpoint_after:
+                checkpoint_after = await self._reset_scan_checkpoint(checkpoint_after, run_id)
             await self._call_db(
                 self.db.update_live_top_creation_run,
                 run_id,
@@ -317,6 +312,7 @@ class LiveTopCreations:
                         "live_channel_id": live_channel_id,
                         "art_channel_id": art_channel_id,
                         "db_skip_count": db_skip_count,
+                        "unresolved_reservation_keys": unresolved_keys,
                         "posted_duplicate_keys": [post.get("duplicate_key") for post in posts],
                     },
                     "completed_at": datetime.now(timezone.utc).isoformat(),
@@ -345,6 +341,8 @@ class LiveTopCreations:
                 "candidate_count": len(candidates),
                 "posted_count": len(posts),
                 "skipped_count": skipped_count + db_skip_count,
+                "unresolved_reservation_count": len(unresolved_keys),
+                "unresolved_reservation_keys": unresolved_keys,
                 "post_ids": [post.get("top_creation_post_id") for post in posts],
             }
 
@@ -434,6 +432,21 @@ class LiveTopCreations:
                 "status": "skipped_duplicate",
             }
 
+        reservation = await self._call_db(
+            self.db.reserve_live_top_creation_post,
+            {"duplicate_key": candidate["duplicate_key"], "guild_id": guild_id,
+             "run_id": str(run_id), "channel_id": live_channel_id},
+            environment=self.environment,
+        )
+        if reservation is None:
+            self.logger.error(
+                "[LiveTopCreations] unresolved reservation for duplicate_key=%s; reconcile Discord delivery before retry",
+                candidate["duplicate_key"],
+            )
+            return {"status": "unresolved_reservation", "duplicate_key": candidate["duplicate_key"]}
+        if not reservation.get("reservation_id"):
+            raise RuntimeError("top-creations reservation response missing id")
+        reservation_id = reservation["reservation_id"]
         content = self._format_post(candidate, guild_id)
         discord_message_ids: List[str] = []
         for chunk in self._split_discord_content(content):
@@ -442,6 +455,10 @@ class LiveTopCreations:
             if message_id is None:
                 raise RuntimeError("top-creations Discord send returned no message id")
             discord_message_ids.append(message_id)
+            await self._call_db(
+                self.db.update_live_top_creation_reservation, reservation_id,
+                {"discord_message_ids": discord_message_ids.copy()}, guild_id=guild_id,
+            )
 
         post = await self._call_db(
             self.db.store_live_top_creation_post,
@@ -468,8 +485,27 @@ class LiveTopCreations:
             environment=self.environment,
         )
         if not post:
-            raise RuntimeError("failed to persist top-creations post")
+            raise RuntimeError("failed to persist top-creations post; reservation requires reconciliation")
+        await self._call_db(
+            self.db.update_live_top_creation_reservation, reservation_id,
+            {"status": "posted", "top_creation_post_id": str(post["top_creation_post_id"])},
+            guild_id=guild_id,
+        )
         return post
+
+    async def _reset_scan_checkpoint(self, checkpoint: Dict[str, Any], run_id: str) -> Dict[str, Any]:
+        """Start the next rolling sweep after a complete, successfully handled page."""
+        lookback = max(1, self._env_int("LIVE_TOP_CREATIONS_COLD_START_LOOKBACK_HOURS", 48))
+        if self.environment == "dev":
+            lookback = max(1, int(self.dry_run_lookback_hours or 6))
+        reset = dict(checkpoint)
+        reset.update({"last_source_id": None, "last_source_message_id": None,
+                      "last_source_created_at": (datetime.now(timezone.utc) - timedelta(hours=lookback)).isoformat(),
+                      "last_run_id": run_id})
+        saved = await self._call_db(self.db.upsert_live_top_creation_checkpoint, reset, environment=self.environment)
+        if not saved:
+            raise RuntimeError("failed to persist top-creations sweep reset")
+        return saved
 
     async def _write_checkpoint(
         self,
@@ -482,6 +518,7 @@ class LiveTopCreations:
         status: str,
         *,
         skipped_count: int,
+        prior_state: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         newest = self._newest_message(messages)
         if newest is None:
@@ -505,6 +542,7 @@ class LiveTopCreations:
                 "last_source_created_at": newest.get("created_at"),
                 "last_run_id": run_id,
                 "state": {
+                    **(prior_state or {}),
                     "last_status": status,
                     "posted_duplicate_keys": sorted(posted_keys)[-500:],
                     "skipped_count": skipped_count,
@@ -889,6 +927,7 @@ class LiveTopCreations:
         attachments: List[Dict[str, Any]],
         art_channel_id: Optional[int],
     ) -> Optional[str]:
+        attachments = [a for a in attachments if a.get("url") or a.get("proxy_url")]
         if art_channel_id and int(message.get("channel_id") or 0) == int(art_channel_id):
             if any(
                 cls._attachment_has_extension(attachment, cls.IMAGE_EXTENSIONS + cls.VIDEO_EXTENSIONS)
@@ -896,6 +935,16 @@ class LiveTopCreations:
             ):
                 return "top_art_share"
         if any(cls._attachment_has_extension(attachment, cls.VIDEO_EXTENSIONS) for attachment in attachments):
+            return "top_generation"
+        # Image-focused creation channels commonly contain generations with no
+        # caption and arbitrary filenames. Do not infer this for general channels,
+        # where an image attachment may just be a screenshot or a reference.
+        channel_name = str(message.get("channel_name") or "").lower()
+        channel_tokens = set(filter(None, re.split(r"[^a-z0-9]+", channel_name)))
+        if channel_tokens.intersection({"image", "images", "art", "gens", "generations"}) and any(
+            cls._attachment_has_extension(attachment, cls.IMAGE_EXTENSIONS)
+            for attachment in attachments
+        ):
             return "top_generation"
         return None
 
@@ -911,7 +960,14 @@ class LiveTopCreations:
 
     @classmethod
     def _media_refs(cls, attachments: List[Dict[str, Any]], source_kind: str = "top_generation") -> List[Dict[str, Any]]:
-        extensions = cls.IMAGE_EXTENSIONS + cls.VIDEO_EXTENSIONS if source_kind == "top_art_share" else cls.VIDEO_EXTENSIONS
+        attachments = [a for a in attachments if a.get("url") or a.get("proxy_url")]
+        extensions = cls.IMAGE_EXTENSIONS + cls.VIDEO_EXTENSIONS
+        if source_kind != "top_art_share" and any(
+            cls._attachment_has_extension(attachment, cls.VIDEO_EXTENSIONS)
+            for attachment in attachments
+        ):
+            # Preserve video selection when a message also contains reference images.
+            extensions = cls.VIDEO_EXTENSIONS
         refs: List[Dict[str, Any]] = []
         for attachment in attachments:
             if not cls._attachment_has_extension(attachment, extensions):
@@ -942,8 +998,19 @@ class LiveTopCreations:
 
     @staticmethod
     def _attachment_has_extension(attachment: Dict[str, Any], extensions: tuple) -> bool:
-        filename = (attachment.get("filename") or attachment.get("url") or "").lower()
-        return any(filename.endswith(extension) for extension in extensions)
+        # Discord CDN URLs often have signing query parameters; the filename may
+        # also be absent in archived messages. Check all available paths and then
+        # use the declared MIME type for common supported formats.
+        for value in (attachment.get("filename"), attachment.get("url"), attachment.get("proxy_url")):
+            if isinstance(value, str) and urlsplit(value).path.lower().endswith(extensions):
+                return True
+        mime_extensions = {
+            "image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif",
+            "image/webp": ".webp", "video/mp4": ".mp4",
+            "video/quicktime": ".mov", "video/webm": ".webm",
+        }
+        content_type = str(attachment.get("content_type") or "").split(";", 1)[0].strip().lower()
+        return mime_extensions.get(content_type) in extensions
 
     @staticmethod
     def _candidate_body(message: Dict[str, Any], source_kind: str, reaction_count: int) -> str:
@@ -1030,8 +1097,5 @@ class LiveTopCreations:
             return None
         return max(
             messages,
-            key=lambda msg: (
-                str(msg.get("created_at") or ""),
-                int(msg.get("message_id") or 0),
-            ),
+            key=lambda msg: int(msg.get("message_id") or 0),
         )

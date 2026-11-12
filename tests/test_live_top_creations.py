@@ -57,6 +57,7 @@ class FakeDB:
         self.posts = []
         self.checkpoints = []
         self._posted_by_dup_key = {}  # composite unique: environment -> dup_key -> post
+        self.reservations = {}
 
     # -- reads (accept environment kwarg) --
 
@@ -77,6 +78,20 @@ class FakeDB:
 
     def get_archived_messages_after_checkpoint(self, checkpoint=None, guild_id=None, channel_ids=None, limit=200, exclude_author_ids=None):
         return self.messages[:limit]
+
+    def reserve_live_top_creation_post(self, reservation, environment="prod"):
+        key = (environment, reservation["duplicate_key"])
+        if key in self.reservations:
+            return None
+        row = {**reservation, "reservation_id": str(len(self.reservations) + 1),
+               "status": "reserved", "discord_message_ids": []}
+        self.reservations[key] = row
+        return row.copy()
+
+    def update_live_top_creation_reservation(self, reservation_id, updates, guild_id=None):
+        row = next(row for row in self.reservations.values() if row["reservation_id"] == reservation_id)
+        row.update(updates)
+        return row.copy()
 
     def store_live_top_creation_post(self, post, environment="prod"):
         row = {**post, "top_creation_post_id": f"post-{len(self.posts) + 1}"}
@@ -135,6 +150,74 @@ def test_live_top_creations_posts_and_persists_ordered_message_ids_without_daily
         "top_generation:1:101",
     ]
     assert not hasattr(service, "generate_summary")
+
+
+def test_image_generations_in_creation_channels_are_posted_but_general_screenshots_are_not(monkeypatch):
+    monkeypatch.setenv("TOP_GEN_CHANNEL", "2")
+    channel = FakeChannel()
+    generated = _message(111, filename="arbitrary.png", content="", reactions=7)
+    generated["channel_name"] = "minimax_h3_image"
+    screenshot = _message(112, filename="screenshot.png", content="", reactions=8)
+    screenshot["channel_name"] = "general"
+    db = FakeDB(messages=[generated, screenshot])
+
+    result = asyncio.run(LiveTopCreations(db, bot=FakeBot(channel), min_reactions=3).run_once("test"))
+
+    assert result["posted_count"] == 1
+    assert db.posts[0]["source_kind"] == "top_generation"
+    assert db.posts[0]["source_message_id"] == 111
+    assert "https://cdn.example.test/arbitrary.png" in channel.sent[0]
+
+
+def test_generation_channel_matching_uses_whole_tokens_and_video_refs_take_precedence():
+    service = LiveTopCreations(FakeDB(), min_reactions=3)
+    gens = _message(113, filename="result.webp", content="")
+    gens["channel_name"] = "community-gens"
+    unrelated = _message(114, filename="screen.png", content="")
+    unrelated["channel_name"] = "imagination"
+    mixed = _message(115, filename="clip.mp4")
+    mixed["channel_name"] = "general"
+    mixed["attachments"] = json.dumps([
+        {"url": "https://cdn.example.test/reference.png", "filename": "reference.png"},
+        {"url": "https://cdn.example.test/clip.mp4", "filename": "clip.mp4"},
+    ])
+
+    candidates = service._select_candidates([gens, unrelated, mixed], 1, 4)
+
+    assert {c["source_message_id"] for c in candidates} == {113, 115}
+    mixed_candidate = next(c for c in candidates if c["source_message_id"] == 115)
+    assert [ref["filename"] for ref in mixed_candidate["media_refs"]] == ["clip.mp4"]
+
+
+def test_signed_urls_and_mime_only_media_are_eligible_but_missing_urls_are_not():
+    service = LiveTopCreations(FakeDB(), min_reactions=3)
+    signed = _message(116)
+    signed["channel_name"] = "minimax_h3_image"
+    signed["attachments"] = [{"url": "https://cdn.example.test/result.PNG?signature=abc"}]
+    mime_only = _message(117)
+    mime_only["channel_name"] = "community-gens"
+    mime_only["attachments"] = [{"proxy_url": "https://cdn.example.test/opaque", "content_type": "image/webp; charset=binary"}]
+    unavailable = _message(118)
+    unavailable["channel_name"] = "community-gens"
+    unavailable["attachments"] = [{"filename": "result.png", "content_type": "image/png"}]
+    video = _message(119)
+    video["channel_name"] = "general"
+    video["attachments"] = [{"url": "https://cdn.example.test/opaque", "content_type": "video/mp4"}]
+    mixed = _message(120)
+    mixed["channel_name"] = "community-gens"
+    mixed["attachments"] = [
+        {"url": "https://cdn.example.test/result.png", "filename": "result.png"},
+        {"filename": "unavailable.mp4"},
+    ]
+
+    candidates = service._select_candidates([signed, mime_only, unavailable, video, mixed], 1, 4)
+
+    by_id = {c["source_message_id"]: c for c in candidates}
+    assert set(by_id) == {116, 117, 119, 120}
+    assert by_id[116]["media_refs"][0]["url"].endswith("result.PNG?signature=abc")
+    assert by_id[117]["media_refs"][0]["url"] == "https://cdn.example.test/opaque"
+    assert by_id[119]["media_refs"][0]["content_type"] == "video/mp4"
+    assert by_id[120]["media_refs"][0]["url"] == "https://cdn.example.test/result.png"
 
 
 def test_live_top_creations_disables_mentions_and_sanitizes_tags(monkeypatch):
@@ -451,10 +534,7 @@ def test_live_top_creations_overflow_keeps_overflow_eligible(monkeypatch):
 
 
 def test_live_top_creations_overflow_older_low_reaction_candidate_preserved(monkeypatch):
-    """BLOCKER: an older, lower-reaction candidate left in the overflow must not
-    be skipped. The cursor is the newest message that is NOT an unprocessed
-    overflow candidate, so ALL overflow remains eligible next run regardless of
-    age/reaction ordering."""
+    """The cursor must remain before the earliest unprocessed candidate."""
     monkeypatch.setenv("TOP_GEN_CHANNEL", "2")
     channel = FakeChannel()
     # 50 high-reaction processed candidates.
@@ -487,15 +567,12 @@ def test_live_top_creations_overflow_older_low_reaction_candidate_preserved(monk
     assert result["status"] == "completed"
     assert result["posted_count"] == LiveTopCreations.MAX_POSTS_SAFETY_BELT
     assert len(channel.sent) == LiveTopCreations.MAX_POSTS_SAFETY_BELT
-    # Cursor = newest message that is NOT an unprocessed overflow candidate (the
-    # non-candidate message 61), which is BEFORE all overflow (51-60) — so the
-    # older, lower-reaction overflow candidate is NOT skipped.
-    assert db.checkpoint["last_source_message_id"] == 61
+    # Message 61 must not move the cursor past overflow IDs 51–60.
+    assert db.checkpoint["last_source_message_id"] == 50
 
 
 def test_live_top_creations_prod_stale_checkpoint_reanchors(monkeypatch):
-    """A legacy checkpoint whose cursor is years old (e.g. 2023) must be re-anchored
-    to a recent lookback so the feature does not scan/post old archived content."""
+    """An old cursor is backlog, not grounds to discard unprocessed messages."""
     monkeypatch.setenv("TOP_GEN_CHANNEL", "2")
     monkeypatch.setenv("LIVE_TOP_CREATIONS_COLD_START_LOOKBACK_HOURS", "48")
     channel = FakeChannel()
@@ -511,11 +588,8 @@ def test_live_top_creations_prod_stale_checkpoint_reanchors(monkeypatch):
 
     assert result["status"] == "completed"
     checkpoint_before = db.runs[0]["checkpoint_before"]
-    ts = datetime.fromisoformat(checkpoint_before["last_message_created_at"].replace("Z", "+00:00"))
-    now = datetime.now(timezone.utc)
-    assert now - timedelta(hours=49) <= ts <= now - timedelta(hours=47)
-    # the stale 2023 cursor must NOT survive re-anchoring
-    assert checkpoint_before.get("last_source_created_at") != stale["last_source_created_at"]
+    assert checkpoint_before["last_message_created_at"] == "2023-08-27T00:25:06+00:00"
+    assert checkpoint_before["last_message_id"] == 114515197222
 
 
 def test_live_top_creations_prod_empty_checkpoint_reanchors(monkeypatch):
@@ -547,7 +621,7 @@ def test_live_top_creations_prod_bare_source_id_checkpoint_reanchors(monkeypatch
 
 
 def test_live_top_creations_prod_naive_timestamp_reanchors(monkeypatch):
-    """A timezone-less (naive) stale timestamp must not crash and must re-anchor."""
+    """A timezone-less old timestamp remains a usable backlog cursor."""
     monkeypatch.setenv("TOP_GEN_CHANNEL", "2")
     monkeypatch.setenv("LIVE_TOP_CREATIONS_COLD_START_LOOKBACK_HOURS", "48")
     stale = {"last_source_created_at": "2023-08-27T00:25:06"}  # no tz
@@ -556,4 +630,206 @@ def test_live_top_creations_prod_naive_timestamp_reanchors(monkeypatch):
     result = asyncio.run(service.run_once("test"))
     assert result["status"] == "completed"
     ckpt = db.runs[0]["checkpoint_before"]
-    assert ckpt["last_source_created_at"] != stale["last_source_created_at"]
+    assert ckpt["last_source_created_at"] == "2023-08-27T00:25:06"
+
+
+def test_rolling_scan_drains_overflow_then_reconsiders_late_reactions(monkeypatch):
+    monkeypatch.setenv("TOP_GEN_CHANNEL", "2")
+    now = datetime.now(timezone.utc).isoformat()
+    messages = [_message(i, reactions=10) for i in range(1, 65)]
+    for row in messages:
+        row["created_at"] = now
+    messages[0]["reaction_count"] = 0
+
+    class CursorDB(FakeDB):
+        def get_top_creation_scan_page(self, checkpoint, guild_id, channel_ids, limit):
+            cursor = checkpoint.get("last_message_id")
+            rows = sorted(self.messages, key=lambda row: row["message_id"])
+            if cursor is not None:
+                rows = [row for row in rows if row["message_id"] > cursor]
+            else:
+                rows = [row for row in rows if row["created_at"] > checkpoint["last_message_created_at"]]
+            return rows[:limit]
+
+    db = CursorDB(checkpoint={"last_source_created_at": "2020-01-01T00:00:00Z"}, messages=messages)
+    service = LiveTopCreations(db, bot=FakeBot(FakeChannel()), max_messages=64)
+    assert asyncio.run(service.run_once())["posted_count"] == 50
+    assert db.checkpoint["last_source_message_id"] == 51
+    assert asyncio.run(service.run_once())["posted_count"] == 13
+    messages[0]["reaction_count"] = 9
+    new_message = _message(65, reactions=9)
+    new_message["created_at"] = now
+    messages.append(new_message)  # new arrivals do not prevent the next sweep
+    assert asyncio.run(service.run_once())["posted_count"] == 2
+    assert len(db.posts) == 65
+    assert len({row["duplicate_key"] for row in db.posts}) == 65
+
+
+def test_scan_read_failure_does_not_reset_checkpoint(monkeypatch):
+    monkeypatch.setenv("TOP_GEN_CHANNEL", "2")
+    class BrokenDB(FakeDB):
+        def get_top_creation_scan_page(self, *args):
+            raise RuntimeError("database unavailable")
+    checkpoint = {"last_source_message_id": 123, "state": {"posted_duplicate_keys": ["keep"]}}
+    db = BrokenDB(checkpoint=checkpoint)
+    result = asyncio.run(LiveTopCreations(db, bot=FakeBot(FakeChannel())).run_once())
+    assert result["status"] == "failed"
+    assert db.checkpoints == []
+    assert db.checkpoint["last_source_message_id"] == 123
+
+
+def test_reservation_blocks_retry_after_ambiguous_discord_send():
+    class AmbiguousChannel(FakeChannel):
+        async def send(self, content, **kwargs):
+            await super().send(content, **kwargs)
+            raise TimeoutError("Discord response lost")
+
+    db = FakeDB()
+    channel = AmbiguousChannel()
+    service = LiveTopCreations(db, bot=FakeBot(channel))
+    candidate = service._select_candidates([_message(101)], 1, 4)[0]
+    for _ in range(2):
+        try:
+            asyncio.run(service._publish_candidate(channel, candidate, "run-1", 1, 2))
+        except (TimeoutError, RuntimeError):
+            pass
+        else:
+            assert _ == 1  # a confirmed reservation conflict reports unresolved
+    assert len(channel.sent) == 1
+    assert next(iter(db.reservations.values()))["status"] == "reserved"
+
+
+def test_dedupe_lookup_failure_fails_closed():
+    class BrokenLookup(FakeDB):
+        def get_live_top_creation_post_by_duplicate_key(self, *args, **kwargs):
+            raise RuntimeError("database unavailable")
+
+    db, channel = BrokenLookup(), FakeChannel()
+    service = LiveTopCreations(db, bot=FakeBot(channel))
+    candidate = service._select_candidates([_message(101)], 1, 4)[0]
+    try:
+        asyncio.run(service._publish_candidate(channel, candidate, "run-1", 1, 2))
+    except RuntimeError:
+        pass
+    else:
+        assert False, "lookup failure must stop publishing"
+    assert not channel.sent and not db.reservations
+
+
+def test_partial_delivery_records_sent_ids_and_blocks_retry():
+    db, channel = FakeDB(), FakeChannel()
+    service = LiveTopCreations(db, bot=FakeBot(channel))
+    candidate = service._select_candidates([_message(101)], 1, 4)[0]
+    service._split_discord_content = lambda _: ["one", "two"]
+    original_send = channel.send
+    async def fail_second(content, **kwargs):
+        if channel.sent:
+            raise TimeoutError("unknown second send")
+        return await original_send(content, **kwargs)
+    channel.send = fail_second
+    for _ in range(2):
+        try:
+            asyncio.run(service._publish_candidate(channel, candidate, "run-1", 1, 2))
+        except (TimeoutError, RuntimeError):
+            pass
+        else:
+            assert _ == 1  # a confirmed reservation conflict reports unresolved
+    assert channel.sent == ["one"]
+    assert next(iter(db.reservations.values()))["discord_message_ids"] == ["8001"]
+
+
+def test_commit_response_lost_is_reconciled_by_post_lookup():
+    class CommitThenTimeout(FakeDB):
+        def store_live_top_creation_post(self, post, environment="prod"):
+            super().store_live_top_creation_post(post, environment)
+            raise TimeoutError("commit response lost")
+
+    db, channel = CommitThenTimeout(), FakeChannel()
+    service = LiveTopCreations(db, bot=FakeBot(channel))
+    candidate = service._select_candidates([_message(101)], 1, 4)[0]
+    try:
+        asyncio.run(service._publish_candidate(channel, candidate, "run-1", 1, 2))
+    except TimeoutError:
+        pass
+    else:
+        assert False, "lost response should fail this attempt"
+    result = asyncio.run(service._publish_candidate(channel, candidate, "run-1", 1, 2))
+    assert result["status"] == "skipped_duplicate"
+    assert len(channel.sent) == 1
+
+
+def test_scan_paginates_large_backlog_and_respects_post_cap(monkeypatch):
+    monkeypatch.setenv("TOP_GEN_CHANNEL", "2")
+    monkeypatch.setenv("LIVE_TOP_CREATIONS_SCAN_BUDGET", "2000")
+    now = datetime.now(timezone.utc).isoformat()
+    rows = [_message(i, reactions=0) for i in range(1, 1201)]
+    for row in rows:
+        row["created_at"] = now
+    # Candidates in different pages, including overflow after the safety cap.
+    for row in rows[500:560]:
+        row["reaction_count"] = 8
+
+    class PagedDB(FakeDB):
+        def __init__(self):
+            super().__init__(checkpoint={"last_source_created_at": "2020-01-01T00:00:00Z"}, messages=rows)
+            self.requests = []
+
+        def get_top_creation_scan_page(self, checkpoint, guild_id, channel_ids, limit):
+            cursor = checkpoint.get("last_message_id") or 0
+            self.requests.append((cursor, limit))
+            return [row for row in self.messages if row["message_id"] > cursor][:limit]
+
+    db = PagedDB()
+    service = LiveTopCreations(db, bot=FakeBot(FakeChannel()), max_messages=100)
+    result = asyncio.run(service.run_once())
+    assert result["posted_count"] == 50
+    assert len(db.requests) >= 12
+    assert db.checkpoint["last_source_message_id"] == 550
+    assert asyncio.run(service.run_once())["posted_count"] == 10
+    assert db.checkpoints[-2]["last_source_message_id"] == 1200
+    assert db.checkpoint["last_source_message_id"] is None  # next sweep starts immediately
+    assert len(db.posts) == 60
+
+
+def test_scan_budget_bounds_database_work(monkeypatch):
+    monkeypatch.setenv("TOP_GEN_CHANNEL", "2")
+    monkeypatch.setenv("LIVE_TOP_CREATIONS_SCAN_BUDGET", "350")
+    rows = [_message(i, reactions=0) for i in range(1, 601)]
+    class PagedDB(FakeDB):
+        def get_top_creation_scan_page(self, checkpoint, guild_id, channel_ids, limit):
+            cursor = checkpoint.get("last_message_id") or 0
+            return [row for row in self.messages if row["message_id"] > cursor][:limit]
+    db = PagedDB(checkpoint={"last_source_message_id": 0}, messages=rows)
+    result = asyncio.run(LiveTopCreations(db, bot=FakeBot(FakeChannel()), max_messages=100).run_once())
+    assert result["status"] == "skipped"
+    assert db.checkpoint["last_source_message_id"] == 350
+
+
+def test_unresolved_reservation_does_not_block_other_candidates(monkeypatch):
+    monkeypatch.setenv("TOP_GEN_CHANNEL", "2")
+    db = FakeDB(messages=[_message(101), _message(102)])
+    db.reserve_live_top_creation_post({"duplicate_key": "top_generation:1:101"})
+    channel = FakeChannel()
+    result = asyncio.run(LiveTopCreations(db, bot=FakeBot(channel)).run_once("test"))
+    assert result["unresolved_reservation_keys"] == ["top_generation:1:101"]
+    assert result["unresolved_reservation_count"] == 1
+    assert result["posted_count"] == 1 and len(channel.sent) == 1
+    assert "top_generation:1:101" not in db.checkpoint["state"]["posted_duplicate_keys"]
+    assert db.runs[-1]["metadata"]["unresolved_reservation_keys"] == ["top_generation:1:101"]
+
+
+def test_checkpoint_read_failure_stops_before_scan_or_writes(monkeypatch):
+    monkeypatch.setenv("TOP_GEN_CHANNEL", "2")
+    class BrokenCheckpoint(FakeDB):
+        def get_live_top_creation_checkpoint(self, *args, **kwargs):
+            raise RuntimeError("checkpoint unavailable")
+        def get_archived_messages_after_checkpoint(self, *args, **kwargs):
+            raise AssertionError("must not scan")
+    db, channel = BrokenCheckpoint(), FakeChannel()
+    try:
+        asyncio.run(LiveTopCreations(db, bot=FakeBot(channel)).run_once("test"))
+    except RuntimeError as exc:
+        assert "checkpoint unavailable" in str(exc)
+    else:
+        assert False, "checkpoint lookup must fail closed"
+    assert not db.runs and not db.checkpoints and not channel.sent
