@@ -1154,11 +1154,11 @@ def test_bot_reply_to_untracked_message_skipped():
 
 
 def test_bot_reply_shares_member_context_cap():
-    from src.features.gating.gating_cog import INTRO_REVIEW_CONTEXT_MESSAGES
+    from src.features.gating.gating_cog import INTRO_CONTEXT_MESSAGES
 
     cog, _channel = _make_cog_for_recovery()
     cog._pending_messages[100] = _MEMBER_ID
-    for i in range(INTRO_REVIEW_CONTEXT_MESSAGES):
+    for i in range(INTRO_CONTEXT_MESSAGES):
         mid = 100 + i
         cog._pending_messages[mid] = _MEMBER_ID
         cog._append_member_history(_MEMBER_ID, _member_message(mid, f"msg {i}"))
@@ -1167,7 +1167,7 @@ def test_bot_reply_shares_member_context_cap():
     cog._record_bot_reply_context(_bot_reply_message(9999, 100, "hey"))
 
     context = cog._member_context(_MEMBER_ID)
-    assert len(context) == INTRO_REVIEW_CONTEXT_MESSAGES
+    assert len(context) == INTRO_CONTEXT_MESSAGES
     assert context[0][0] == 101  # msg 100 evicted
     assert context[-1] == (9999, "hey", True)
 
@@ -1200,11 +1200,11 @@ def test_review_context_renders_role_labels(fresh_event_loop, monkeypatch):
 
     captured = {}
 
-    async def fake_llm(**kwargs):
+    async def fake_llm(role=None, **kwargs):
         captured['content'] = kwargs['messages'][0]['content']
         return "KEEP\nwelcome aboard!"
 
-    monkeypatch.setattr(gc, 'get_llm_response', fake_llm)
+    monkeypatch.setattr(gc, 'get_llm_for', fake_llm)
 
     message = SimpleNamespace(
         id=100,
@@ -1223,9 +1223,9 @@ def test_review_context_renders_role_labels(fresh_event_loop, monkeypatch):
 
 
 def test_intro_review_prompt_includes_no_reply_action():
-    from src.features.gating.gating_cog import _INTRO_REVIEW_PROMPT
+    from src.features.gating.gating_cog import _INTRO_PROMPT
 
-    assert "NO_REPLY" in _INTRO_REVIEW_PROMPT
+    assert "NO_REPLY" in _INTRO_PROMPT
 
 
 def test_review_no_reply_posts_nothing_and_keeps_message(fresh_event_loop, monkeypatch):
@@ -1239,10 +1239,10 @@ def test_review_no_reply_posts_nothing_and_keeps_message(fresh_event_loop, monke
     cog._append_member_history(_MEMBER_ID, _member_message(100, "thanks!"))
     cog.db.expire_pending_intro = MagicMock()
 
-    async def fake_llm(**kwargs):
+    async def fake_llm(role=None, **kwargs):
         return "NO_REPLY\n(no note needed)"
 
-    monkeypatch.setattr(gc, 'get_llm_response', fake_llm)
+    monkeypatch.setattr(gc, 'get_llm_for', fake_llm)
 
     message = SimpleNamespace(
         id=100,
@@ -1265,27 +1265,27 @@ def test_review_no_reply_posts_nothing_and_keeps_message(fresh_event_loop, monke
 
 @pytest.mark.parametrize("action", ["KEEP", "FEEDBACK"])
 def test_intro_review_prompt_mentions_human_review(action):
-    from src.features.gating.gating_cog import _INTRO_REVIEW_PROMPT
+    from src.features.gating.gating_cog import _INTRO_PROMPT
 
     # The agent (not the harness) writes the reply; it must be told to mention
     # that a human will review the member's intro.
-    assert "human will review their intro" in _INTRO_REVIEW_PROMPT
+    assert "human will review their intro" in _INTRO_PROMPT
 
 
 def test_intro_review_prompt_forbids_claiming_speaker_role():
-    from src.features.gating.gating_cog import _INTRO_REVIEW_PROMPT
+    from src.features.gating.gating_cog import _INTRO_PROMPT
 
     # The reviewer reply must not tell a member they are already a Speaker —
     # only a human approver grants the role. This is the regression behind the
     # pinned #support thread ("now you're a Speaker" replies without a role).
-    assert "NEVER tell them they are already a Speaker" in _INTRO_REVIEW_PROMPT
-    assert "cannot grant roles" in _INTRO_REVIEW_PROMPT
+    assert "NEVER tell them they are already a Speaker" in _INTRO_PROMPT
+    assert "cannot grant roles" in _INTRO_PROMPT
 
     # The prohibition must be global (any action, any reply), not just the
     # KEEP branch — the "now you're a Speaker" phrasing happened in a KEEP
     # welcome, but feedback replies must not claim the role either.
-    assert "NEVER tell a member they are already a Speaker" in _INTRO_REVIEW_PROMPT
-    assert "now you're a Speaker" in _INTRO_REVIEW_PROMPT
+    assert "NEVER tell a member they are already a Speaker" in _INTRO_PROMPT
+    assert "now you're a Speaker" in _INTRO_PROMPT
 
 
 def test_remove_member_messages_clears_review_context():

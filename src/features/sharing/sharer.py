@@ -11,7 +11,7 @@ import mimetypes # For inferring content type from URL
 
 from src.common.db_handler import DatabaseHandler
 # Import the dispatcher
-from src.common.llm import get_llm_response
+from src.common.llm.routing import get_llm_for
 from .subfeatures.notify_user import send_post_share_notification
 from .models import PublicationSourceContext, SocialPublishRequest
 from .social_publish_service import SocialPublishService
@@ -467,12 +467,10 @@ class Sharer:
                     )
                 
                 self.logger.info(f"Generating LLM description (for non-Twitter use) via dispatcher for message {message_id}...")
-                # Build a concise prompt for the LLM. The function `get_llm_response` expects the standard
-                # arguments (client_name, model, system_prompt, messages,…). We were previously calling it
-                # with a non-existent `prompt` kwarg which caused a TypeError and aborted the sharing flow.
-                llm_description = await get_llm_response(
-                    client_name="claude",
-                    model="claude-sonnet-4-5-20250929",
+                # Build a concise prompt for the LLM. Provider/model/reasoning are resolved
+                # centrally by role via `get_llm_for`.
+                llm_description = await get_llm_for(
+                    "social_copy",
                     system_prompt=(
                         "You are an expert social-media copywriter. Respond with exactly one engaging yet "
                         "concise sentence (no hashtags) that describes the attached media so it can be used "

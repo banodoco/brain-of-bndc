@@ -48,19 +48,19 @@ class OpenRouterClient(DeepSeekClient):
     ) -> None:
         """Translate DeepSeek-direct reasoning controls to OpenRouter params.
 
-        ``thinking_enabled`` (DEEPSEEK_THINKING_ENABLED / per-request kwarg)
-        maps to ``reasoning.enabled``; ``reasoning_effort`` stays a top-level
-        param (OpenRouter accepts the OpenAI-style name).
+        ``thinking_enabled`` (LLM_THINKING_ENABLED / per-request kwarg) maps to
+        ``reasoning.enabled``; ``reasoning_effort`` stays a top-level param
+        (OpenRouter accepts the OpenAI-style name).
 
         Muse Spark via OpenRouter is a reasoning-mandatory model — the API
         returns 400 if ``reasoning.enabled=false``. Force it on for
-        ``muse-spark``/``meta`` models regardless of the env flag (which is
-        `false` for DeepSeek direct). Pinning only for DeepSeek models.
+        ``muse-spark``/``meta`` models regardless of the env flag. Pinning
+        only for DeepSeek models.
         """
         model = str(params.get("model") or "")
         is_deepseek = "deepseek" in model.lower()
         is_muse_spark = "muse-spark" in model.lower() or "muse_spark" in model.lower()
-        # Muse Spark *must* have reasoning enabled, even if DEEPSEEK_THINKING_ENABLED=false
+        # Muse Spark *must* have reasoning enabled, even if LLM_THINKING_ENABLED=false
         if is_muse_spark:
             thinking_enabled = True
         reasoning: Dict[str, Any] = {"enabled": bool(thinking_enabled)}

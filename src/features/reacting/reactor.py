@@ -12,10 +12,6 @@ from src.common.openmuse_interactor import OpenMuseInteractor # <<< Added OpenMu
 from src.common.llm.claude_client import ClaudeClient # Added LLM Client import
 from .subfeatures.permission_handler import handle_request_curation_permission
 
-# Assuming get_llm_response is structured to be importable like this:
-# This might need adjustment based on your project structure for src.common.llm
-from src.common.llm import get_llm_response
-
 # --- BEGIN NEW IMPORT FOR DISPUTE RESOLVER ---
 from .subfeatures.dispute_resolver import handle_initiate_dispute_resolution
 # --- END NEW IMPORT FOR DISPUTE RESOLVER ---
@@ -383,7 +379,6 @@ class Reactor:
         await handle_initiate_dispute_resolution(
             message=message,
             db_handler=self.db_handler,
-            get_llm_response_func=get_llm_response, # Pass the imported get_llm_response
             logger=self.logger,
             dev_mode=self.dev_mode
         )

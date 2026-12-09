@@ -1046,7 +1046,7 @@ async def test_call_llm_skips_native_tools_for_claude():
         patch.object(_llm_module, "get_llm_response", new=_fake_get_llm_response),
         patch.dict(
             "os.environ",
-            {"LIVE_UPDATE_SOCIAL_LLM_CLIENT": "claude"},
+            {"LLM_LIVE_UPDATE_SOCIAL_CLIENT": "claude"},
             clear=False,
         ),
     ):

@@ -11,7 +11,7 @@ from uuid import uuid4
 import discord
 from discord.ext import commands, tasks
 
-from src.common.llm.deepseek_client import DeepSeekClient
+from src.common.llm.routing import make_client, route
 from src.common.db_handler import WalletUpdateBlockedError
 from src.common.discord_utils import split_message
 from src.features.payments.payment_service import PaymentActor, PaymentActorKind
@@ -234,16 +234,13 @@ class AdminChatCog(commands.Cog):
         self._guild_context_cache: dict[int, tuple[float, int | None]] = {}
         self._rate_limits: dict[int, deque[float]] = {}
         self._processing_intents: set[str] = set()
-        self._classifier_model = os.getenv(
-            "ADMIN_CHAT_CLASSIFIER_MODEL",
-            os.getenv("ADMIN_CHAT_MODEL", "deepseek-v4-pro"),
-        )
+        self._classifier_model = route("admin_chat_classifier").model
         try:
-            self._classifier_client = DeepSeekClient()
+            self._classifier_client = make_client("admin_chat_classifier")
         except Exception:
             self._classifier_client = None
             logger.warning(
-                "[AdminChat] DEEPSEEK_API_KEY not set - payment reply classification will use keyword fallback"
+                "[AdminChat] Classifier LLM unavailable - payment reply classification will use keyword fallback"
             )
 
         # Get admin user ID

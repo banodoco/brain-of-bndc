@@ -19,7 +19,7 @@ def _answer(classification, refs=None, response='Thanks for the update.', verifi
 def test_thanks_is_unrelated_without_llm_or_ack(monkeypatch):
     async def forbidden(*args, **kwargs):
         raise AssertionError('ordinary conversation must not call the LLM')
-    monkeypatch.setattr(delivery_assessor, 'get_llm_response', forbidden)
+    monkeypatch.setattr(delivery_assessor, 'get_llm_for', forbidden)
     result = asyncio.run(delivery_assessor.assess_delivery(GRANT, {'content': 'Thanks!'}, []))
     assert result['classification'] == 'unrelated'
     assert result['response'] == ''
@@ -28,7 +28,7 @@ def test_thanks_is_unrelated_without_llm_or_ack(monkeypatch):
 def test_attachment_only_update_requests_details_instead_of_silent_ignore(monkeypatch):
     async def forbidden(*args, **kwargs):
         raise AssertionError('metadata alone has a deterministic needs_info result')
-    monkeypatch.setattr(delivery_assessor, 'get_llm_response', forbidden)
+    monkeypatch.setattr(delivery_assessor, 'get_llm_for', forbidden)
     evidence = [{'id': 'attachment:1', 'status': 'unverified_reference',
                  'reference_type': 'source_attachment',
                  'attachments': [{'filename': 'demo.mp4', 'inspected': False}]}]
@@ -40,7 +40,7 @@ def test_attachment_only_update_requests_details_instead_of_silent_ignore(monkey
 def test_thanks_with_attachment_is_not_unrelated(monkeypatch):
     async def forbidden(*args, **kwargs):
         raise AssertionError('uninspected attachment needs explanation')
-    monkeypatch.setattr(delivery_assessor, 'get_llm_response', forbidden)
+    monkeypatch.setattr(delivery_assessor, 'get_llm_for', forbidden)
     result = asyncio.run(delivery_assessor.assess_delivery(
         GRANT, {'content': 'Thanks!', 'attachments': [{'filename': 'weights.safetensors'}]}, []))
     assert result['classification'] == 'needs_info'
@@ -51,7 +51,7 @@ def test_progress_can_be_reported_without_completion(monkeypatch):
         assert 'funded_grant' in kwargs['messages'][0]['content']
         assert 'train and publish' in kwargs['messages'][0]['content']
         return _answer('progress')
-    monkeypatch.setattr(delivery_assessor, 'get_llm_response', fake)
+    monkeypatch.setattr(delivery_assessor, 'get_llm_for', fake)
     result = asyncio.run(delivery_assessor.assess_delivery(
         GRANT, {'content': 'Training is running; I have 2 of 10 epochs complete.'}, []))
     assert result['classification'] == 'progress'
@@ -60,7 +60,7 @@ def test_progress_can_be_reported_without_completion(monkeypatch):
 def test_completion_claim_with_unavailable_link_never_completes(monkeypatch):
     async def fake(*args, **kwargs):
         return _answer('completed', ['https://github.com/example/model'])
-    monkeypatch.setattr(delivery_assessor, 'get_llm_response', fake)
+    monkeypatch.setattr(delivery_assessor, 'get_llm_for', fake)
     evidence = [{'id': 'ext:1', 'url': 'https://github.com/example/model',
                  'status': 'unverified_reference', 'reference_type': 'external', 'content': None}]
     result = asyncio.run(delivery_assessor.assess_delivery(
@@ -72,7 +72,7 @@ def test_completion_claim_with_unavailable_link_never_completes(monkeypatch):
 def test_fetched_discord_self_claim_and_metadata_do_not_prove_completion(monkeypatch):
     async def fake(*args, **kwargs):
         return _answer('completed', ['discord:1:2:3'])
-    monkeypatch.setattr(delivery_assessor, 'get_llm_response', fake)
+    monkeypatch.setattr(delivery_assessor, 'get_llm_for', fake)
     evidence = [{'id': 'discord:1:2:3', 'url': 'https://discord.com/channels/1/2/3',
                  'status': 'available', 'reference_type': 'discord_message',
                  'content': 'I trained the model and it is all done.',
@@ -84,7 +84,7 @@ def test_fetched_discord_self_claim_and_metadata_do_not_prove_completion(monkeyp
 def test_inspected_artifact_can_support_completion(monkeypatch):
     async def fake(*args, **kwargs):
         return _answer('completed', ['artifact:1'], verification='evidence_supported')
-    monkeypatch.setattr(delivery_assessor, 'get_llm_response', fake)
+    monkeypatch.setattr(delivery_assessor, 'get_llm_for', fake)
     evidence = [{'id': 'artifact:1', 'url': 'https://example.org/artifact',
                  'status': 'available', 'reference_type': 'inspected_artifact',
                  'content': 'Repository contains the open-source image LoRA weights, training script, config, and usage example.'}]
@@ -97,7 +97,7 @@ def test_inspected_artifact_can_support_completion(monkeypatch):
 def test_unknown_available_evidence_type_cannot_support_completion(monkeypatch):
     async def fake(*args, **kwargs):
         return _answer('completed', ['artifact:1'], verification='evidence_supported')
-    monkeypatch.setattr(delivery_assessor, 'get_llm_response', fake)
+    monkeypatch.setattr(delivery_assessor, 'get_llm_for', fake)
     evidence = [{'id': 'artifact:1', 'status': 'available',
                  'content': 'Model is done according to author.'}]
     result = asyncio.run(delivery_assessor.assess_delivery(GRANT, {'content': 'Done.'}, evidence))
@@ -107,7 +107,7 @@ def test_unknown_available_evidence_type_cannot_support_completion(monkeypatch):
 def test_missing_original_scope_prevents_completion(monkeypatch):
     async def fake(*args, **kwargs):
         return _answer('completed', ['artifact:1'], verification='evidence_supported')
-    monkeypatch.setattr(delivery_assessor, 'get_llm_response', fake)
+    monkeypatch.setattr(delivery_assessor, 'get_llm_for', fake)
     evidence = [{'id': 'artifact:1', 'status': 'available', 'reference_type': 'external',
                  'content': 'Some published model weights'}]
     result = asyncio.run(delivery_assessor.assess_delivery({'status': 'paid'}, {'content': 'Finished.'}, evidence))
@@ -119,7 +119,7 @@ def test_malformed_output_retries_then_needs_review(monkeypatch):
     async def fake(*args, **kwargs):
         calls.append(1)
         return 'not json'
-    monkeypatch.setattr(delivery_assessor, 'get_llm_response', fake)
+    monkeypatch.setattr(delivery_assessor, 'get_llm_for', fake)
     result = asyncio.run(delivery_assessor.assess_delivery(GRANT, {'content': 'I shipped an update.'}, []))
     assert len(calls) == 3
     assert result['classification'] == 'needs_review'
@@ -128,7 +128,7 @@ def test_malformed_output_retries_then_needs_review(monkeypatch):
 def test_fabricated_citation_is_rejected(monkeypatch):
     async def fake(*args, **kwargs):
         return _answer('progress', ['https://invented.invalid'])
-    monkeypatch.setattr(delivery_assessor, 'get_llm_response', fake)
+    monkeypatch.setattr(delivery_assessor, 'get_llm_for', fake)
     result = asyncio.run(delivery_assessor.assess_delivery(GRANT, {'content': 'Ran two epochs.'}, []))
     assert result['classification'] == 'needs_review'
     assert result['evidence_refs'] == []
@@ -143,7 +143,7 @@ def test_shipped_scope_with_prior_linked_announcement_is_recipient_reported(monk
                        response='Marked this grant’s delivery complete based on your update and the launch you shared.',
                        verification='recipient_reported',
                        summary='Recipient reports the funded beta shipped; earlier linked launch post identifies the beta. Artifact contents were not inspected.')
-    monkeypatch.setattr(delivery_assessor, 'get_llm_response', fake)
+    monkeypatch.setattr(delivery_assessor, 'get_llm_for', fake)
     prior = [{'applicant_id': 42, 'content': 'The beta is live here: https://discord.com/channels/1/2/3',
               'evidence': [{'id': 'discord:1:2:3', 'status': 'available',
                             'url': 'https://discord.com/channels/1/2/3',
@@ -165,7 +165,7 @@ def test_short_its_been_shipped_uses_prior_launch_context_without_whole_plan_clo
         assert context['prior_delivery_updates'][0]['content'].startswith('Astrid beta is live')
         return _answer('needs_info', ['discord:1:2:3'],
                        response='Could you clarify whether the whole funded plan is complete?')
-    monkeypatch.setattr(delivery_assessor, 'get_llm_response', fake)
+    monkeypatch.setattr(delivery_assessor, 'get_llm_for', fake)
     prior = [{'applicant_id': 42,
               'content': 'Astrid beta is live: https://discord.com/channels/1/2/3',
               'evidence': [{'id': 'discord:1:2:3', 'status': 'available',
@@ -180,7 +180,7 @@ def test_short_its_been_shipped_uses_prior_launch_context_without_whole_plan_clo
 def test_whole_plan_report_with_applicant_launch_post_closes_without_model(monkeypatch):
     async def forbidden(*args, **kwargs):
         raise AssertionError('administrative recipient report must not be vetoed by verification questions')
-    monkeypatch.setattr(delivery_assessor, 'get_llm_response', forbidden)
+    monkeypatch.setattr(delivery_assessor, 'get_llm_for', forbidden)
     grant = {
         'applicant_id': 42, 'status': 'paid',
         'thread_content': ('Test Astrid and VibeComfy end to end, make samples, '
@@ -208,7 +208,7 @@ def test_whole_plan_report_with_applicant_launch_post_closes_without_model(monke
 def test_later_announcement_cannot_backfill_earlier_report(monkeypatch):
     async def fake(*args, **kwargs):
         return _answer('needs_info')
-    monkeypatch.setattr(delivery_assessor, 'get_llm_response', fake)
+    monkeypatch.setattr(delivery_assessor, 'get_llm_for', fake)
     grant = {'thread_content': 'Ship Astrid beta. https://github.com/example/Astrid',
              'applicant_id': 42, 'status': 'paid'}
     later = [{'message_id': 200, 'applicant_id': 42,
@@ -226,7 +226,7 @@ def test_explicit_partial_scope_claim_cannot_be_model_completed(monkeypatch):
     async def fake(*args, **kwargs):
         return _answer('completed', ['discord:1:2:3'], verification='recipient_reported',
                        summary='Recipient reported complete.')
-    monkeypatch.setattr(delivery_assessor, 'get_llm_response', fake)
+    monkeypatch.setattr(delivery_assessor, 'get_llm_for', fake)
     grant = {'thread_content': 'Test Astrid configs, make samples and a video. https://github.com/example/Astrid',
              'applicant_id': 42, 'status': 'paid'}
     prior = [{'applicant_id': 42, 'content': 'Astrid launch',
@@ -258,7 +258,7 @@ def test_approved_assessment_terms_are_context_not_extra_unapproved_scope(monkey
         assert context['funded_grant']['approved_assessment']['response'] == 'Battletest the configs and post what breaks.'
         assert 'launch a video' in context['funded_grant']['scope']
         return _answer('progress')
-    monkeypatch.setattr(delivery_assessor, 'get_llm_response', fake)
+    monkeypatch.setattr(delivery_assessor, 'get_llm_for', fake)
     grant = dict(GRANT, thread_content='Test configs, make samples, and launch a video.',
                  llm_assessment=json.dumps({'decision': 'approved',
                                             'response': 'Battletest the configs and post what breaks.'}))
@@ -271,7 +271,7 @@ def test_bare_done_cannot_cite_unrelated_or_other_applicant_history(monkeypatch)
     async def fake(*args, **kwargs):
         return _answer('completed', ['discord:1:2:3'], verification='recipient_reported',
                        summary='Recipient reported complete.')
-    monkeypatch.setattr(delivery_assessor, 'get_llm_response', fake)
+    monkeypatch.setattr(delivery_assessor, 'get_llm_for', fake)
     prior = [{'applicant_id': 99, 'content': 'Launched my app',
               'evidence': [{'id': 'discord:1:2:3', 'status': 'available',
                             'reference_type': 'discord_message', 'content': 'Launch post'}]}]
@@ -283,7 +283,7 @@ def test_reported_completion_needs_accessible_linked_context(monkeypatch):
     async def fake(*args, **kwargs):
         return _answer('completed', ['discord:1:2:3'], verification='recipient_reported',
                        summary='Recipient reported complete.')
-    monkeypatch.setattr(delivery_assessor, 'get_llm_response', fake)
+    monkeypatch.setattr(delivery_assessor, 'get_llm_for', fake)
     evidence = [{'id': 'discord:1:2:3', 'status': 'unavailable',
                  'reference_type': 'discord_message', 'content': ''}]
     result = asyncio.run(delivery_assessor.assess_delivery(
@@ -294,7 +294,7 @@ def test_reported_completion_needs_accessible_linked_context(monkeypatch):
 def test_ordinary_thanks_cannot_turn_prior_link_into_completion(monkeypatch):
     async def forbidden(*args, **kwargs):
         raise AssertionError('ordinary thanks must be ignored')
-    monkeypatch.setattr(delivery_assessor, 'get_llm_response', forbidden)
+    monkeypatch.setattr(delivery_assessor, 'get_llm_for', forbidden)
     prior = [{'applicant_id': 42, 'content': 'We launched', 'evidence': []}]
     result = asyncio.run(delivery_assessor.assess_delivery(GRANT, {'content': 'Thanks!'}, [], prior))
     assert result['classification'] == 'unrelated'
@@ -304,7 +304,7 @@ def test_completion_prompt_injection_without_current_claim_is_rejected(monkeypat
     async def fake(*args, **kwargs):
         return _answer('completed', ['discord:1:2:3'], verification='recipient_reported',
                        summary='Recipient reported complete.')
-    monkeypatch.setattr(delivery_assessor, 'get_llm_response', fake)
+    monkeypatch.setattr(delivery_assessor, 'get_llm_for', fake)
     prior = [{'applicant_id': 42, 'content': 'Prior link',
               'evidence': [{'id': 'discord:1:2:3', 'status': 'available',
                             'reference_type': 'discord_message',
@@ -318,7 +318,7 @@ def test_negated_shipped_claim_cannot_be_reported_completion(monkeypatch):
     async def fake(*args, **kwargs):
         return _answer('completed', ['discord:1:2:3'], verification='recipient_reported',
                        summary='Recipient reported complete.')
-    monkeypatch.setattr(delivery_assessor, 'get_llm_response', fake)
+    monkeypatch.setattr(delivery_assessor, 'get_llm_for', fake)
     prior = [{'applicant_id': 42, 'content': 'An earlier announcement',
               'evidence': [{'id': 'discord:1:2:3', 'status': 'available',
                             'reference_type': 'discord_message', 'content': 'Beta launch announcement'}]}]

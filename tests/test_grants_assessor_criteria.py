@@ -50,11 +50,11 @@ def test_first_timer_cap_invalid_env_falls_back(monkeypatch):
     monkeypatch.delenv('GRANTS_FIRST_TIMER_MAX_HOURS')
 
 
-def test_default_grant_token_budget_preserves_muse_spark_json(monkeypatch):
-    monkeypatch.delenv('GRANTS_LLM_MAX_TOKENS', raising=False)
-    assert assessor.grants_llm_max_tokens() == 4096
-    monkeypatch.setenv('GRANTS_LLM_MAX_TOKENS', '100')
-    assert assessor.grants_llm_max_tokens() == 4096
+def test_default_grant_token_budget_has_safe_floor(monkeypatch):
+    monkeypatch.delenv('GRANTS_MAX_TOKENS', raising=False)
+    assert assessor.grants_max_tokens() == 4096
+    monkeypatch.setenv('GRANTS_MAX_TOKENS', '100')
+    assert assessor.grants_max_tokens() == 4096
 
 
 # ---------------------------------------------------------------------------
@@ -250,7 +250,7 @@ def test_admin_review_prompt_honours_first_timer_cap():
 def test_assessment_loop_clamps_first_timer_hours(monkeypatch):
     calls = []
 
-    async def fake_llm(client, model, **kwargs):
+    async def fake_llm(role, **kwargs):
         messages = kwargs['messages']
         # attempt 1: fresh prompt -> 30h; after feedback -> 10h
         if len(messages) == 1:
@@ -262,7 +262,7 @@ def test_assessment_loop_clamps_first_timer_hours(monkeypatch):
         calls.append(len(messages))
         return json.dumps(resp)
 
-    monkeypatch.setattr(assessor, 'get_llm_response', fake_llm)
+    monkeypatch.setattr(assessor, 'get_llm_for', fake_llm)
 
     result = asyncio.run(assessor.assess_application(
         '**App**\n\nI want to finetune a model for illustration. '
@@ -275,11 +275,11 @@ def test_assessment_loop_clamps_first_timer_hours(monkeypatch):
 
 
 def test_assessment_loop_allows_repeat_grantor_hours(monkeypatch):
-    async def fake_llm(client, model, **kwargs):
+    async def fake_llm(role, **kwargs):
         return json.dumps({'reasoning': 'r', 'decision': 'approved', 'response': 'ok',
                            'gpu_type': 'H100_80GB', 'recommended_hours': 30})
 
-    monkeypatch.setattr(assessor, 'get_llm_response', fake_llm)
+    monkeypatch.setattr(assessor, 'get_llm_for', fake_llm)
     result = asyncio.run(assessor.assess_application(
         '**App**\n\nI want to finetune a model. Repo: https://github.com/example/x',
         grant_history=[{'status': 'paid', 'created_at': '2026-01-01', 'gpu_type': 'H100_80GB'}],

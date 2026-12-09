@@ -1054,28 +1054,21 @@ class LiveUpdateSocialAgent:
         Claude/Gemini return plain text. Callers route through
         ``_extract_native_tool_call`` first and fall back to the text parser.
         """
-        import os
-
         from src.common.llm import get_llm_response
+        from src.common.llm.routing import route
 
         messages: List[Dict[str, Any]] = [
             {"role": "user", "content": user_message},
         ]
 
-        # Live-update social drafting runs on DeepSeek by default, decoupled from
-        # the (Anthropic-billed) chain vendor. Overridable via env if needed.
-        client_name = (os.getenv("LIVE_UPDATE_SOCIAL_LLM_CLIENT") or "deepseek").strip().lower()
-
-        # Determine model based on client + depth
-        depth = payload.depth or "high"
-        model = (
-            (os.getenv("LIVE_UPDATE_SOCIAL_LLM_MODEL") or "").strip()
-            or self._select_model(client_name, depth, payload)
-        )
+        # Provider/model/reasoning are resolved centrally by role.
+        resolved = route("live_update_social")
+        client_name = resolved.client
+        model = resolved.model
 
         logger.info(
             "LiveUpdateSocialAgent: calling %s model=%s depth=%s",
-            client_name, model, depth,
+            client_name, model, payload.depth or "high",
         )
 
         # DeepSeek/OpenAI support NATIVE function calling through the shared
@@ -1094,6 +1087,7 @@ class LiveUpdateSocialAgent:
             "system_prompt": system_prompt,
             "messages": messages,
             "max_tokens": 4096,
+            **resolved.reasoning_kwargs,
         }
         if native_tool_calling:
             call_kwargs.update(
@@ -1110,23 +1104,6 @@ class LiveUpdateSocialAgent:
                 "LiveUpdateSocialAgent: LLM call failed: %s", e, exc_info=True
             )
             raise
-
-    @staticmethod
-    def _select_model(client_name: str, depth: str, payload: LiveUpdateHandoffPayload) -> str:
-        """Select the appropriate model based on chain fields."""
-        if client_name == "deepseek":
-            # Valid models on this DeepSeek endpoint: deepseek-v4-pro / -flash.
-            return "deepseek-v4-pro"
-        if client_name == "claude":
-            if depth == "high":
-                return "claude-opus-4-6"
-            return "claude-sonnet-4-20250514"
-        elif client_name == "openai":
-            return "gpt-4o"
-        elif client_name == "gemini":
-            return "gemini-2.5-pro"
-        # Default fallback
-        return "deepseek-v4-pro"
 
     # ── tool call parsing ────────────────────────────────────────────
 

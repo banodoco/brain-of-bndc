@@ -19,8 +19,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src.common.db_handler import DatabaseHandler
-from src.common.llm.claude_client import ClaudeClient
-from src.common.llm.deepseek_client import DeepSeekClient
+from src.common.llm import SUPPORTED_CLIENTS
+from src.common.llm.routing import make_client
 from src.features.summarising.topic_editor import TopicEditor
 
 
@@ -40,7 +40,7 @@ class MinimalDiscordBot:
         self.server_config = db_handler.server_config
         self.logger = logger
         self.dev_mode = True
-        self.claude_client = llm_client or ClaudeClient()
+        self.claude_client = llm_client or make_client("topic_editor")
 
     @property
     def user(self):
@@ -169,13 +169,14 @@ def _new_discord_client() -> discord.Client:
 
 
 def _build_topic_llm_client(provider: str) -> Any:
-    provider = (provider or "claude").strip().lower()
-    if provider == "claude":
-        return ClaudeClient()
-    if provider == "deepseek":
-        os.environ.setdefault("TOPIC_EDITOR_MODEL", "deepseek-v4-pro")
-        return DeepSeekClient()
-    raise ValueError("Unsupported --llm-client value. Use 'claude' or 'deepseek'.")
+    """Build the topic-editor client via the central router.
+
+    ``provider`` is a routing client key; when given it overrides the global
+    ``LLM_CLIENT`` for this run only.
+    """
+    if provider:
+        os.environ["LLM_CLIENT"] = provider
+    return make_client("topic_editor")
 
 
 async def _login_with_backoff(token: str) -> discord.Client:
@@ -222,14 +223,14 @@ async def main() -> None:
     parser.add_argument("--live-channel-id", help="Override prod live update channel id for TopicEditor replay")
     parser.add_argument(
         "--llm-client",
-        choices=["claude", "deepseek"],
+        choices=sorted(SUPPORTED_CLIENTS),
         default=None,
-        help="LLM backend for TopicEditor. Can also be set with TOPIC_EDITOR_LLM_CLIENT.",
+        help="LLM backend for TopicEditor. Overrides LLM_CLIENT for this run.",
     )
     args = parser.parse_args()
 
     load_dotenv(ROOT / ".env", override=True)
-    args.llm_client = args.llm_client or os.getenv("TOPIC_EDITOR_LLM_CLIENT", "deepseek")
+    args.llm_client = args.llm_client or os.getenv("LLM_CLIENT", "deepseek")
     if args.art_channel_id:
         os.environ["DEV_ART_CHANNEL_ID"] = str(args.art_channel_id)
     if args.summary_channel_id:
@@ -241,7 +242,7 @@ async def main() -> None:
     for noisy_logger in ("httpx", "httpcore", "supabase", "postgrest"):
         logging.getLogger(noisy_logger).setLevel(logging.WARNING)
     if args.topic_editor_replay_prod:
-        os.environ["TOPIC_EDITOR_LLM_CLIENT"] = args.llm_client
+        os.environ["LLM_CLIENT"] = args.llm_client
         await _run_topic_editor_replay(args)
         return
 

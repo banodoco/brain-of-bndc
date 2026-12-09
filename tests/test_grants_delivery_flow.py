@@ -88,7 +88,7 @@ def make_message(thread, *, message_id=700, author_id=50, content='I finished a 
     msg = SimpleNamespace(
         id=message_id, author=author, guild=SimpleNamespace(id=1), channel=thread,
         content=content, jump_url=f'https://discord.com/channels/1/800/{message_id}',
-        attachments=[], embeds=[], created_at=datetime(2026, 10, 27, 12, tzinfo=timezone.utc),
+        attachments=[], embeds=[], created_at=datetime.now(timezone.utc) - timedelta(days=1),
     )
     async def reply(text, **kwargs):
         ack = SimpleNamespace(
@@ -116,7 +116,7 @@ def make_cog(store=None, *, applicant_id=50, admin_id=50):
     cog.grants_channel_id = 900
     cog.db = SimpleNamespace(get_grant_by_thread=lambda *_a, **_k: {
         'thread_id': 800, 'guild_id': 1, 'applicant_id': applicant_id,
-        'status': 'paid', 'paid_at': '2026-10-26T00:00:00+00:00',
+        'status': 'paid', 'paid_at': (datetime.now(timezone.utc) - timedelta(days=2)).isoformat(),
         'thread_content': 'Build a released open source tool',
     })
     cog._processing_threads = set()
@@ -408,7 +408,7 @@ def test_update_before_paid_at_is_not_recorded():
     cog = make_cog()
     thread = FakeThread()
     msg = make_message(thread)
-    msg.created_at = datetime(2026, 10, 25, tzinfo=timezone.utc)
+    msg.created_at = datetime.now(timezone.utc) - timedelta(days=3)
     asyncio.run(cog._process_delivery_update(msg, cog.db.get_grant_by_thread(800)))
     assert not cog.delivery_store.rows
 

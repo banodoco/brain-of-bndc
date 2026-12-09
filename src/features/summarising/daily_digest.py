@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .live_top_creations import LiveTopCreations, _send_without_mentions
+from src.common.llm.routing import route
 
 logger = logging.getLogger(__name__)
 
@@ -63,19 +64,13 @@ def _env_flag(name: str, default: bool = False) -> bool:
 def _resolve_digest_model(model: Optional[str] = None) -> str:
     """Resolve the editorial LLM model for the daily digest.
 
-    Falls back through the digest-specific env var, then the topic editor's
-    model, then the shared live-update default — so the digest tracks whatever
-    model the hourly live-update editor is already using in this environment.
+    An explicitly supplied ``model`` wins; otherwise the ``daily_digest`` role
+    route decides, so provider/model selection stays in
+    :mod:`src.common.llm.routing`.
     """
     if model:
         return model
-    from src.features.summarising.editor_models import DEFAULT_LIVE_UPDATE_MODEL  # noqa: PLC0415
-
-    return (
-        os.getenv("DAILY_DIGEST_MODEL")
-        or os.getenv("TOPIC_EDITOR_MODEL")
-        or DEFAULT_LIVE_UPDATE_MODEL
-    )
+    return route("daily_digest").model
 
 
 def topics_to_legacy_daily_summary_items(

@@ -648,8 +648,8 @@ class TestDispatcherRegistration:
             assert result == {"success": False, "error": "Permission denied"}
 
 
-class TestOpenRouterWiring:
-    """Support turns run on Muse Spark 1.3 via OpenRouter when configured."""
+class TestSupportRouting:
+    """Support turns resolve their client/model via the central routing module."""
 
     def _fresh_cog(self, monkeypatch, support_channel="123"):
         monkeypatch.setenv("SUPPORT_CHANNEL_ID", support_channel)
@@ -664,31 +664,33 @@ class TestOpenRouterWiring:
         cog.configured = True
         return cog
 
-    def test_openrouter_key_wires_muse_spark_1_3(self, monkeypatch):
-        monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
-        monkeypatch.delenv("SUPPORT_AGENT_MODEL", raising=False)
+    def test_routed_client_and_model_reach_the_agent(self, monkeypatch):
+        sentinel = object()
+        monkeypatch.setattr(
+            support_cog_module, "make_client", lambda role: sentinel)
+        monkeypatch.setenv("LLM_SUPPORT_MODEL", "meta/muse-spark-1.3-contributor")
         cog = self._fresh_cog(monkeypatch)
         agent = cog._ensure_agent()
         assert isinstance(agent, AdminChatAgent)
-        assert isinstance(agent.client, support_cog_module.OpenRouterClient)
-        assert agent.client.client.base_url.host == "openrouter.ai"
+        assert agent.client is sentinel
         assert agent.model == "meta/muse-spark-1.3-contributor"
-        assert agent.model == support_cog_module.SUPPORT_AGENT_MODEL_DEFAULT
 
-    def test_support_agent_model_env_overrides_slug(self, monkeypatch):
-        monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
-        monkeypatch.setenv("SUPPORT_AGENT_MODEL", "stealth/ox-alpha-snapshot")
+    def test_support_model_env_overrides_slug(self, monkeypatch):
+        monkeypatch.setenv("LLM_SUPPORT_MODEL", "stealth/ox-alpha-snapshot")
         cog = self._fresh_cog(monkeypatch)
         agent = cog._ensure_agent()
         assert agent.model == "stealth/ox-alpha-snapshot"
 
-    def test_missing_key_falls_back_to_defaults(self, monkeypatch):
-        monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    def test_client_build_failure_falls_back_to_defaults(self, monkeypatch):
+        def _boom(role):
+            raise RuntimeError("no key")
+
+        monkeypatch.setattr(support_cog_module, "make_client", _boom)
         cog = self._fresh_cog(monkeypatch)
         client, model = cog._build_llm()
         assert client is None and model is None
         agent = cog._ensure_agent()
-        # Falls back to DeepSeekClient default inside AdminChatAgent.
+        # Falls back to the routed admin-chat client inside AdminChatAgent.
         from src.common.llm.deepseek_client import DeepSeekClient
         assert isinstance(agent.client, DeepSeekClient)
 

@@ -7,14 +7,12 @@ from typing import Optional
 
 from src.features.grants.pricing import GPU_RATES, calculate_grant_cost, max_grant_hours, max_grant_usd
 from src.common.soul import BOT_VOICE
-from src.common.llm import get_llm_response
+from src.common.llm.routing import get_llm_for, route
 
 logger = logging.getLogger('DiscordBot')
 
-DEFAULT_GRANTS_LLM_CLIENT = 'openrouter'
-DEFAULT_GRANTS_LLM_MODEL = 'meta/muse-spark-1.3-contributor'
-DEFAULT_GRANTS_LLM_MAX_TOKENS = 4096
-MIN_GRANTS_LLM_MAX_TOKENS = 512
+DEFAULT_GRANTS_MAX_TOKENS = 4096
+MIN_GRANTS_MAX_TOKENS = 512
 
 CONCURRENT_GRANTS_POLICY = """### Mandatory grant review policy (overrides any conflicting instruction above)
 The current per-grant cap is ${max_grant_usd:.0f}, equivalent to {max_grant_hours} H100 hours including fees. Recommendations from 10 to {max_grant_hours} hours are allowed when their calculated cost fits that cap; the first-time applicant cap remains 10 hours by default. Ignore older limits in a stored prompt.
@@ -55,33 +53,6 @@ def _fill_prompt_template(prompt: str, gpu_info: str) -> str:
     )
 
 
-def _grants_llm_config() -> tuple[str, str]:
-    """Resolve the LLM provider used for grant reviews.
-
-    GRANTS_LLM_CLIENT: one of openrouter | claude | deepseek | openai | gemini
-    (default openrouter).
-    GRANTS_LLM_MODEL: model name; defaults per client when unset.
-
-    Routing through the central dispatcher (src.common.llm.get_llm_response)
-    means grants keep working if a provider's key lapses — flip the env vars
-    instead of editing code.
-    """
-    # Deployment templates commonly define optional variables as blank. Treat
-    # blank/whitespace-only values as absent rather than producing an invalid
-    # dispatcher client or pairing OpenRouter with Claude's default model.
-    client = (os.getenv('GRANTS_LLM_CLIENT') or '').strip().lower() or DEFAULT_GRANTS_LLM_CLIENT
-    model = (os.getenv('GRANTS_LLM_MODEL') or '').strip()
-    if not model:
-        model = {
-            'openrouter': DEFAULT_GRANTS_LLM_MODEL,
-            'claude': 'claude-sonnet-4-5-20250929',
-            'deepseek': 'deepseek-v4-flash',
-            'openai': 'gpt-4o-mini',
-            'gemini': 'gemini-2.0-flash',
-        }.get(client, DEFAULT_GRANTS_LLM_MODEL)
-    return client, model
-
-
 def first_timer_max_hours() -> int:
     """Hour cap for first-time applicants ('start small' rule). Env-tunable."""
     try:
@@ -90,14 +61,14 @@ def first_timer_max_hours() -> int:
         return 10
 
 
-def grants_llm_max_tokens() -> int:
+def grants_max_tokens() -> int:
     """Completion budget for grant-review calls, with a safe practical floor."""
     try:
-        configured = (os.getenv('GRANTS_LLM_MAX_TOKENS') or '').strip()
-        value = int(configured or DEFAULT_GRANTS_LLM_MAX_TOKENS)
-        return value if value >= MIN_GRANTS_LLM_MAX_TOKENS else DEFAULT_GRANTS_LLM_MAX_TOKENS
+        configured = (os.getenv('GRANTS_MAX_TOKENS') or '').strip()
+        value = int(configured or DEFAULT_GRANTS_MAX_TOKENS)
+        return value if value >= MIN_GRANTS_MAX_TOKENS else DEFAULT_GRANTS_MAX_TOKENS
     except ValueError:
-        return DEFAULT_GRANTS_LLM_MAX_TOKENS
+        return DEFAULT_GRANTS_MAX_TOKENS
 
 
 def min_application_chars() -> int:
@@ -291,7 +262,7 @@ async def interpret_admin_decision(thread_content: str, admin_message: str,
         RuntimeError if all attempts fail
     """
     system_prompt = _build_admin_review_prompt(server_config=server_config, guild_id=guild_id)
-    client_name, model = _grants_llm_config()
+    client_name = route('grants').client
 
     user_content = f"## Original Application\n\n{thread_content}"
 
@@ -312,7 +283,7 @@ async def interpret_admin_decision(thread_content: str, admin_message: str,
     last_error = None
 
     for attempt in range(max_attempts):
-        call_kwargs = {'max_tokens': grants_llm_max_tokens(), 'temperature': 0.2}
+        call_kwargs = {'max_tokens': grants_max_tokens(), 'temperature': 0.2}
         if client_name == 'deepseek':
             # Structured output: DeepSeek reasoning can burn the whole token
             # budget and return no final text. Disable it and request JSON mode
@@ -326,9 +297,8 @@ async def interpret_admin_decision(thread_content: str, admin_message: str,
             call_kwargs['response_format'] = {'type': 'json_object'}
         response_text = None
         try:
-            response_text = await get_llm_response(
-                client_name,
-                model,
+            response_text = await get_llm_for(
+                'grants',
                 system_prompt=system_prompt,
                 messages=messages,
                 **call_kwargs,
@@ -440,7 +410,7 @@ async def assess_application(thread_content: str, grant_history: list | None = N
         RuntimeError if all attempts fail
     """
     system_prompt = _build_system_prompt(server_config=server_config, guild_id=guild_id)
-    client_name, model = _grants_llm_config()
+    client_name = route('grants').client
 
     user_content = f'Please review this grant application:\n\n{thread_content}'
 
@@ -470,7 +440,7 @@ async def assess_application(thread_content: str, grant_history: list | None = N
     first_grant = not any(g.get('status') == 'paid' for g in (grant_history or []))
 
     for attempt in range(max_attempts):
-        call_kwargs = {'max_tokens': grants_llm_max_tokens(), 'temperature': 0.3}
+        call_kwargs = {'max_tokens': grants_max_tokens(), 'temperature': 0.3}
         if client_name == 'deepseek':
             # Structured output: DeepSeek reasoning can burn the whole token
             # budget and return no final text. Disable it and request JSON mode
@@ -483,9 +453,8 @@ async def assess_application(thread_content: str, grant_history: list | None = N
             call_kwargs['thinking_enabled'] = True
             call_kwargs['response_format'] = {'type': 'json_object'}
         try:
-            response_text = await get_llm_response(
-                client_name,
-                model,
+            response_text = await get_llm_for(
+                'grants',
                 system_prompt=system_prompt,
                 messages=messages,
                 **call_kwargs,

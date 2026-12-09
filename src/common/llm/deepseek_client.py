@@ -73,11 +73,17 @@ class DeepSeekClient(BaseLLMClient):
             if kwargs.get(name) is not None:
                 params[name] = kwargs[name]
 
-        reasoning_effort = kwargs.get("reasoning_effort") or os.getenv("DEEPSEEK_REASONING_EFFORT")
+        reasoning_effort = (
+            kwargs.get("reasoning_effort")
+            or getattr(self, "default_reasoning_effort", None)
+            or os.getenv("LLM_REASONING_EFFORT")
+            or DEFAULT_REASONING_EFFORT
+        )
         thinking_enabled = kwargs.get("thinking_enabled")
         if thinking_enabled is None:
-            thinking_enabled = _env_flag("DEEPSEEK_THINKING_ENABLED", True)
-        self._apply_reasoning(params, reasoning_effort, thinking_enabled)
+            thinking_enabled = getattr(
+                self, "default_thinking_enabled", _env_flag("LLM_THINKING_ENABLED", True)
+            )
 
         response = await self.client.chat.completions.create(**params)
         if tools:

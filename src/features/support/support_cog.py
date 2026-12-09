@@ -19,34 +19,13 @@ from typing import Any, Dict, List, Optional
 import discord
 from discord.ext import commands
 
-from src.common.llm.deepseek_client import DeepSeekClient
+from src.common.llm.routing import make_client, route
 from src.features.admin_chat.agent import AdminChatAgent
 from src.common.discord_utils import split_message
 
 logger = logging.getLogger('DiscordBot')
 
 SUPPORT_CHANNEL_ID_DEFAULT = "1163250319107555388"
-
-# Support turns run on Muse Spark 1.3 Contributor via OpenRouter
-# (OpenAI-compatible endpoint). Override with SUPPORT_AGENT_MODEL if needed.
-SUPPORT_AGENT_MODEL_DEFAULT = "meta/muse-spark-1.3-contributor"
-
-
-class OpenRouterClient(DeepSeekClient):
-    """DeepSeek wire-format client pointed at OpenRouter.
-
-    Inherits generate_chat_completion unchanged — OpenRouter speaks the
-    same OpenAI-compatible protocol; only key and base URL differ.
-    """
-
-    def __init__(self) -> None:
-        api_key = os.getenv("OPENROUTER_API_KEY")
-        if not api_key:
-            raise ValueError("OPENROUTER_API_KEY not found in environment")
-        from openai import AsyncOpenAI
-        base_url = os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
-        self.client = AsyncOpenAI(api_key=api_key, base_url=base_url)
-
 
 # Threads younger than this may still be picked up by the on_ready catch-up.
 CATCHUP_MAX_AGE_SECONDS = 48 * 3600
@@ -244,24 +223,17 @@ class SupportCog(commands.Cog):
         return f"<@{admin_id}>" if admin_id else "@admin"
 
     def _build_llm(self):
-        """Return (client, model) for support turns: Ox Alpha via OpenRouter.
+        """Return (client, model) for support turns, resolved via LLM routing.
 
-        Falls back to the AdminChatAgent defaults (DeepSeek) when
-        OPENROUTER_API_KEY is unset, so the cog never hard-fails on a
-        missing key.
+        Falls back to the AdminChatAgent defaults when the routed support
+        client cannot be initialized, so the cog never hard-fails.
         """
-        if not os.getenv("OPENROUTER_API_KEY"):
-            logger.warning(
-                "[Support] OPENROUTER_API_KEY not set — falling back to "
-                "the default admin-chat model for support turns"
-            )
-            return None, None
         try:
-            client = OpenRouterClient()
+            client = make_client("support")
         except Exception:
-            logger.exception("[Support] Failed to build OpenRouter client")
+            logger.exception("[Support] Failed to build support LLM client")
             return None, None
-        return client, os.getenv("SUPPORT_AGENT_MODEL", SUPPORT_AGENT_MODEL_DEFAULT)
+        return client, route("support").model
 
     def _ensure_agent(self) -> Optional[AdminChatAgent]:
         """Lazily initialize the agent (avoids issues during bot startup)."""
@@ -551,8 +523,7 @@ class SupportCog(commands.Cog):
                 "user_message": user_message[:4000],
                 "replies": (result.replies if result else None),
                 "tool_calls": (result.actions if result else None),
-                "model": os.getenv("SUPPORT_AGENT_MODEL",
-                                   SUPPORT_AGENT_MODEL_DEFAULT),
+                "model": route("support").model,
                 "guidance_version": GUIDANCE_VERSION,
                 "error": error,
                 "duration_ms": duration_ms,

@@ -5,14 +5,13 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from src.common.soul import BOT_VOICE
+from src.common.llm.routing import get_llm_for
 
 # --- Constants for Dispute Resolution Feature ---
 DISPUTE_RESOLUTION_INITIATOR_ID = 301463647895683072
 DISPUTE_RESOLUTION_LLM_SYSTEM_PROMPT = """Please analyze the provided messages to understand the interactions between the members. If there appears to be a disagreement, comment on how the people were relating such that it came to this point - who seemed to be instigating it, who was responding, and who could have diffused it? More importantly, suggest specific, actionable steps all involved parties could have taken, or could still take, to reach an amicable resolution. Frame your suggestions in a constructive and neutral tone. Explain it but don't be too verbose. Remind them that the community is centered around a shared passion for AI and its creative potential, and encourage them to find common ground and move forward positively.
 
 {bot_voice}"""
-DISPUTE_RESOLUTION_LLM_CLIENT = "openai"
-DISPUTE_RESOLUTION_LLM_MODEL = "o3-mini"
 DISPUTE_RESOLUTION_LLM_MAX_TOKENS = 10024
 DISPUTE_RESOLUTION_TIMESPAN_HOURS = 12
 
@@ -30,7 +29,6 @@ def _get_dispute_prompt(db_handler, guild_id: Optional[int]) -> str:
 async def handle_initiate_dispute_resolution(
     message: discord.Message,
     db_handler, # Expected: DatabaseHandler instance
-    get_llm_response_func, # Expected: get_llm_response function
     logger, # Expected: logging.Logger instance
     dev_mode: bool = False
 ):
@@ -161,14 +159,12 @@ async def handle_initiate_dispute_resolution(
     llm_messages = [{"role": "user", "content": llm_input_content}]
 
     try:
-        logger.info(f"[Reactor][DisputeResolver] Calling LLM for dispute resolution (model: {DISPUTE_RESOLUTION_LLM_MODEL})...")
-        response_text = await get_llm_response_func(
-            client_name=DISPUTE_RESOLUTION_LLM_CLIENT,
-            model=DISPUTE_RESOLUTION_LLM_MODEL,
+        logger.info("[Reactor][DisputeResolver] Calling LLM for dispute resolution...")
+        response_text = await get_llm_for(
+            "dispute",
             system_prompt=_get_dispute_prompt(db_handler, guild_id),
             messages=llm_messages,
             max_completion_tokens=DISPUTE_RESOLUTION_LLM_MAX_TOKENS,
-            reasoning_effort="high"
         )
         logger.info(f"[Reactor][DisputeResolver] Dispute resolution analysis received from LLM for message {message.id}.")
         logger.info(f"[Reactor][DisputeResolver] LLM Dispute Resolution Analysis:\n{response_text[:1000]}...")

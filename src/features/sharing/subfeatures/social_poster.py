@@ -10,7 +10,7 @@ import base64
 from typing import Dict, Optional, List
 from pathlib import Path
 
-from src.common.llm import get_llm_response
+from src.common.llm.routing import get_llm_for
 
 logger = logging.getLogger('DiscordBot')
 
@@ -244,10 +244,9 @@ async def _make_claude_title_request(frames_dir: Path,
         messages_for_dispatcher = [{"role": "user", "content": content_blocks}]
 
         # ---- Call LLM Dispatcher ----
-        logger.info("Requesting video title via dispatcher (Claude Sonnet)...")
-        generated_title = await get_llm_response(
-            client_name="claude",
-            model="claude-sonnet-4-5-20250929",
+        logger.info("Requesting video title via dispatcher (role: social_copy)...")
+        generated_title = await get_llm_for(
+            "social_copy",
             system_prompt=system_prompt,
             messages=messages_for_dispatcher,
             max_tokens=50,
@@ -341,10 +340,9 @@ async def generate_media_title(attachment: Dict, original_comment: Optional[str]
                  messages_for_dispatcher = [{"role": "user", "content": content_blocks}]
 
                  # ---- Call LLM Dispatcher ----
-                 logger.info("Requesting image title via dispatcher (Claude Sonnet)...")
-                 llm_response = await get_llm_response(
-                     client_name="claude",
-                     model="claude-sonnet-4-5-20250929",
+                 logger.info("Requesting image title via dispatcher (role: social_copy)...")
+                 llm_response = await get_llm_for(
+                     "social_copy",
                      system_prompt=system_prompt,
                      messages=messages_for_dispatcher,
                      max_tokens=50,

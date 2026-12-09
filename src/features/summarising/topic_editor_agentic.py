@@ -27,6 +27,7 @@ from src.features.summarising.topic_editor import (
     resolve_topic_editor_evidence_shelf,
     validate_topic_editor_draft,
 )
+from src.common.llm.routing import make_client, route
 
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -537,11 +538,9 @@ async def replay_topic_editor_scenario(
         if actor_kind == "mock":
             actor = MockTopicEditorActor(mode=mock_mode)
         elif actor_kind == "deepseek":
-            from src.common.llm.deepseek_client import DeepSeekClient
-
-            actor = DeepSeekClient()
+            actor = make_client("topic_editor")
             if not model or model == "mock-topic-editor":
-                model = "deepseek-v4-pro"
+                model = route("topic_editor").model
         else:
             raise RuntimeError(f"unsupported replay actor_kind={actor_kind!r}")
         editor = TopicEditor(

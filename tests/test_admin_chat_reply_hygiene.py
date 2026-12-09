@@ -1906,9 +1906,9 @@ class TestFeedbackTurnAllowlist:
 
 
 class TestFeedbackLLMResolver:
-    """LIVE_UPDATE_FEEDBACK_CLIENT / LIVE_UPDATE_FEEDBACK_MODEL drive the
-    sense-check LLM (e.g. GPT Sol via client=openai); defaults stay on the
-    admin-chat client/model."""
+    """The ``feedback`` role (LLM_FEEDBACK_*) drives the sense-check LLM
+    (e.g. GPT Sol via client=openai); when it resolves to the admin-chat
+    provider we reuse the admin-chat client/model."""
 
     def _make_agent(self):
         bot = SimpleNamespace(user=SimpleNamespace(id=999))
@@ -1921,7 +1921,7 @@ class TestFeedbackLLMResolver:
         assert model == agent.model
 
     def test_model_override_keeps_admin_client(self, monkeypatch):
-        monkeypatch.setenv("LIVE_UPDATE_FEEDBACK_MODEL", "gpt-5.6-sol")
+        monkeypatch.setenv("LLM_FEEDBACK_MODEL", "gpt-5.6-sol")
         agent = self._make_agent()
         client, model = agent._resolve_feedback_llm()
         assert client is agent.client
@@ -1932,13 +1932,16 @@ class TestFeedbackLLMResolver:
             tag = "openai"
 
         # The tests conftest stubs src.common.llm as a namespace module, so
-        # patch the attribute on that module object directly.
+        # patch the attribute on that module object directly. Keep the
+        # existing deepseek entry so AdminChatAgent can build its own client.
         import src.common.llm as _llm_stub
+        supported = dict(_llm_stub.SUPPORTED_CLIENTS)
+        supported["openai"] = _FakeOpenAI
         monkeypatch.setattr(
-            _llm_stub, "SUPPORTED_CLIENTS", {"openai": _FakeOpenAI}, raising=False,
+            _llm_stub, "SUPPORTED_CLIENTS", supported, raising=False,
         )
-        monkeypatch.setenv("LIVE_UPDATE_FEEDBACK_CLIENT", "openai")
-        monkeypatch.setenv("LIVE_UPDATE_FEEDBACK_MODEL", "gpt-5.6-sol")
+        monkeypatch.setenv("LLM_FEEDBACK_CLIENT", "openai")
+        monkeypatch.setenv("LLM_FEEDBACK_MODEL", "gpt-5.6-sol")
         agent = self._make_agent()
         client, model = agent._resolve_feedback_llm()
         assert isinstance(client, _FakeOpenAI)
@@ -1946,7 +1949,7 @@ class TestFeedbackLLMResolver:
         assert model == "gpt-5.6-sol"
 
     def test_unknown_client_falls_back_to_admin_client(self, monkeypatch):
-        monkeypatch.setenv("LIVE_UPDATE_FEEDBACK_CLIENT", "martian")
+        monkeypatch.setenv("LLM_FEEDBACK_CLIENT", "martian")
         agent = self._make_agent()
         client, model = agent._resolve_feedback_llm()
         assert client is agent.client

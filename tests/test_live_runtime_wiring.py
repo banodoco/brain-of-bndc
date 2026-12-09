@@ -102,13 +102,10 @@ def make_cog(bot, live_editor=None, top_creations=None):
 
 def test_default_runtime_backend_constructs_topic_editor(monkeypatch):
     monkeypatch.delenv("LIVE_UPDATE_EDITOR_BACKEND", raising=False)
-    # .env may set TOPIC_EDITOR_LLM_CLIENT=deepseek; force the default
-    # constructor path this test is asserting.
-    monkeypatch.setenv("TOPIC_EDITOR_LLM_CLIENT", "")
     constructed = {}
 
     class FakeTopicEditor:
-        def __init__(self, *, bot, db_handler, environment, llm_client=None):
+        def __init__(self, *, bot, db_handler, environment, llm_client=None, model=None):
             constructed["bot"] = bot
             constructed["db_handler"] = db_handler
             constructed["environment"] = environment
@@ -139,11 +136,10 @@ def test_legacy_backend_selector_warns_and_uses_topic_editor(monkeypatch, caplog
     # The legacy editor was removed; a stale LIVE_UPDATE_EDITOR_BACKEND=legacy
     # must log a warning and still construct the topic editor.
     monkeypatch.setenv("LIVE_UPDATE_EDITOR_BACKEND", "legacy")
-    monkeypatch.setenv("TOPIC_EDITOR_LLM_CLIENT", "")
     constructed = {}
 
     class FakeTopicEditor:
-        def __init__(self, *, bot, db_handler, environment, llm_client=None):
+        def __init__(self, *, bot, db_handler, environment, llm_client=None, model=None):
             constructed["bot"] = bot
             constructed["db_handler"] = db_handler
             constructed["environment"] = environment

@@ -6,7 +6,6 @@ the graceful-finalize nudge, and the summariser_cog default model.
 """
 
 import asyncio
-import os
 from types import SimpleNamespace
 
 import pytest
@@ -371,59 +370,36 @@ def test_graceful_finalize_nudge_appears_near_cap_after_compaction(monkeypatch):
 
 
 # --------------------------------------------------------------------------
-# 5. summariser_cog default model
+# 5. summariser_cog wires the topic editor through src.common.llm.routing
 # --------------------------------------------------------------------------
 
-def test_summariser_cog_default_client_is_openrouter_deepseek(monkeypatch):
-    monkeypatch.delenv("TOPIC_EDITOR_MODEL", raising=False)
-    monkeypatch.delenv("TOPIC_EDITOR_LLM_CLIENT", raising=False)
-    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+def test_summariser_cog_builds_editor_from_routing(monkeypatch):
+    monkeypatch.delenv("LIVE_UPDATE_EDITOR_BACKEND", raising=False)
+    sentinel_client = object()
+    monkeypatch.setattr(summariser_cog_module, "make_client", lambda role: sentinel_client)
+    monkeypatch.setattr(
+        summariser_cog_module,
+        "route",
+        lambda role: SimpleNamespace(model="deepseek-v4-pro"),
+    )
 
-    created = {}
+    captured = {}
 
-    class FakeOpenRouterClient:
-        def __init__(self):
-            created["built"] = True
+    class FakeTopicEditor:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
 
-    # The conftest stubs src.common.llm as a bare module, so the real
-    # openrouter_client submodule is not importable here; stub the import
-    # surface and assert only the wiring (client choice + model default).
-    import sys
-    import types
+    monkeypatch.setattr(summariser_cog_module, "TopicEditor", FakeTopicEditor)
 
-    fake_module = types.ModuleType("src.common.llm.openrouter_client")
-    fake_module.OpenRouterClient = FakeOpenRouterClient
-    monkeypatch.setitem(sys.modules, "src.common.llm.openrouter_client", fake_module)
+    class FakeSelf:
+        bot = object()
+        dev_mode = False
 
-    client = summariser_cog_module._build_topic_editor_llm_client()
+    summariser_cog_module.SummarizerCog._build_live_update_editor(FakeSelf(), db_handler="db")
 
-    assert isinstance(client, FakeOpenRouterClient)
-    assert created.get("built") is True
-    assert os.environ.get("TOPIC_EDITOR_MODEL") == "deepseek/deepseek-v4-flash-0731"
-
-
-def test_summariser_cog_deepseek_client_keeps_direct_model(monkeypatch):
-    monkeypatch.delenv("TOPIC_EDITOR_MODEL", raising=False)
-    monkeypatch.setenv("TOPIC_EDITOR_LLM_CLIENT", "deepseek")
-    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
-
-    created = {}
-
-    class FakeDeepSeekClient:
-        def __init__(self):
-            created["built"] = True
-
-    import sys
-    import types
-
-    fake_module = types.ModuleType("src.common.llm.deepseek_client")
-    fake_module.DeepSeekClient = FakeDeepSeekClient
-    monkeypatch.setitem(sys.modules, "src.common.llm.deepseek_client", fake_module)
-
-    client = summariser_cog_module._build_topic_editor_llm_client()
-
-    assert isinstance(client, FakeDeepSeekClient)
-    assert os.environ.get("TOPIC_EDITOR_MODEL") == "deepseek-v4-flash"
+    assert captured["llm_client"] is sentinel_client
+    assert captured["model"] == "deepseek-v4-pro"
+    assert captured["environment"] == "prod"
 
 
 # --------------------------------------------------------------------------

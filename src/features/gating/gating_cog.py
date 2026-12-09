@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 
 import discord
 from discord.ext import commands, tasks
-from src.common.llm import get_llm_response
+from src.common.llm.routing import get_llm_for, route
 from src.common.soul import BOT_VOICE
 from src.features.gating.intro_embed import build_application_embed, extract_approval_request_marker
 
@@ -22,50 +22,31 @@ RECONCILE_HISTORY_HOURS = 1
 STAMP_INLINE_RETRIES = 1
 
 # ── Intro review routing ──
-# Primary + fallback LLM routes used to review new introductions, tried in
-# failover order. DeepSeek is primary: it's cheap and fast for this small
-# classification. The fallback covers transient DeepSeek outages.
-INTRO_REVIEW_PRIMARY_CLIENT = "deepseek"
-INTRO_REVIEW_PRIMARY_MODEL = "deepseek-v4-flash"
-INTRO_REVIEW_FALLBACK_CLIENT = "openai"
-INTRO_REVIEW_FALLBACK_MODEL = "gpt-4o-mini"
-INTRO_REVIEW_CONTEXT_MESSAGES = 16  # member's prior messages + bot replies included as context
-INTRO_REVIEW_CONCURRENCY = 5        # max concurrent review calls
+# Provider/model/reasoning for intro review come from the central router
+# (see src/common/llm/routing.py). Primary is tried first; the fallback
+# covers transient provider outages.
+INTRO_CONTEXT_MESSAGES = 16  # member's prior messages + bot replies included as context
+INTRO_CONCURRENCY = 5        # max concurrent review calls
 DEFAULT_HELP_CHANNEL_ID = 1163250319107555388  # #support
 
 
-def _intro_review_routes() -> list[tuple[str, str]]:
-    """Return the configured intro-review routes in failover order.
+def _intro_review_roles() -> list[str]:
+    """Return the intro-review roles in failover order, de-duplicated by route.
 
-    Env vars INTRO_REVIEW_PRIMARY_CLIENT/MODEL and
-    INTRO_REVIEW_FALLBACK_CLIENT/MODEL override the defaults. Duplicate routes
-    are dropped so a misconfigured env doesn't retry the same client twice.
+    Resolves each role through the central router and drops any whose
+    (client, model) pair was already seen, so a misconfigured fallback never
+    retries the same route twice.
     """
-    configured = (
-        (
-            os.getenv("INTRO_REVIEW_PRIMARY_CLIENT"),
-            os.getenv("INTRO_REVIEW_PRIMARY_MODEL"),
-            INTRO_REVIEW_PRIMARY_CLIENT,
-            INTRO_REVIEW_PRIMARY_MODEL,
-        ),
-        (
-            os.getenv("INTRO_REVIEW_FALLBACK_CLIENT"),
-            os.getenv("INTRO_REVIEW_FALLBACK_MODEL"),
-            INTRO_REVIEW_FALLBACK_CLIENT,
-            INTRO_REVIEW_FALLBACK_MODEL,
-        ),
-    )
-    routes: list[tuple[str, str]] = []
+    roles: list[str] = []
     seen: set[tuple[str, str]] = set()
-    for raw_client, raw_model, default_client, default_model in configured:
-        client = (raw_client or "").strip() or default_client
-        model = (raw_model or "").strip() or default_model
-        route_key = (client.casefold(), model.casefold())
+    for role in ("intro_review", "intro_review_fallback"):
+        resolved = route(role)
+        route_key = (resolved.client.casefold(), resolved.model.casefold())
         if route_key in seen:
             continue
         seen.add(route_key)
-        routes.append((client, model))
-    return routes
+        roles.append(role)
+    return roles
 
 
 def _format_attachments(message: discord.Message) -> str:
@@ -90,7 +71,7 @@ def _format_attachments(message: discord.Message) -> str:
 
 # ── Prompt used by the LLM reviewer for new introductions ──
 
-_INTRO_REVIEW_PROMPT = """\
+_INTRO_PROMPT = """\
 You are a friendly greeter bot for Banodoco, an open-source AI art community on Discord. \
 A new member has posted in the introductions channel. Your job is to welcome them if \
 they've written a real intro, or clean up their message if it doesn't belong here.
@@ -244,7 +225,7 @@ class GatingCog(commands.Cog):
         self._intro_history: dict[int, deque] = {}
 
         # Caps concurrent LLM review calls so a burst of messages doesn't pile up.
-        self._review_semaphore = asyncio.Semaphore(INTRO_REVIEW_CONCURRENCY)
+        self._review_semaphore = asyncio.Semaphore(INTRO_CONCURRENCY)
 
     # ── Config helpers ──
 
@@ -395,7 +376,7 @@ class GatingCog(commands.Cog):
 
     def _append_member_history(self, member_id: int, message: discord.Message) -> None:
         """Record a member's message for use as review context in later reviews."""
-        buf = self._intro_history.setdefault(member_id, deque(maxlen=INTRO_REVIEW_CONTEXT_MESSAGES))
+        buf = self._intro_history.setdefault(member_id, deque(maxlen=INTRO_CONTEXT_MESSAGES))
         buf.append((message.id, message.content or "(no text — media only)", False))
 
     def _member_context(self, member_id: int) -> list[tuple[int, str, bool]]:
@@ -423,7 +404,7 @@ class GatingCog(commands.Cog):
         member_id = self._pending_messages.get(int(ref.message_id))
         if member_id is None:
             return
-        buf = self._intro_history.setdefault(member_id, deque(maxlen=INTRO_REVIEW_CONTEXT_MESSAGES))
+        buf = self._intro_history.setdefault(member_id, deque(maxlen=INTRO_CONTEXT_MESSAGES))
         buf.append((message.id, message.content or "(no text — media only)", True))
 
     async def _review_intro(self, message: discord.Message, history: list[tuple[int, str, bool]] | None = None):
@@ -444,7 +425,7 @@ class GatingCog(commands.Cog):
             context = "\n".join(context_lines) or "(none)"
 
             request = {
-                "system_prompt": _INTRO_REVIEW_PROMPT.format(
+                "system_prompt": _INTRO_PROMPT.format(
                     bot_voice=BOT_VOICE,
                     support_channel=support_mention,
                     gate_channel=gate_mention,
@@ -463,18 +444,15 @@ class GatingCog(commands.Cog):
             }
             last_error: Exception | None = None
             async with self._review_semaphore:
-                for client_name, model in _intro_review_routes():
+                for role in _intro_review_roles():
+                    resolved = route(role)
                     try:
                         route_request = dict(request)
-                        if client_name.casefold() == "deepseek":
-                            # Small classification task — DeepSeek reasoning can
-                            # consume the whole 300-token budget and return no text.
-                            route_request["thinking_enabled"] = False
-                        response = await get_llm_response(
-                            client_name=client_name,
-                            model=model,
-                            **route_request,
-                        )
+                        # KEEP/FEEDBACK/DELETE verdict under a 300-token cap:
+                        # reasoning tokens count against max_tokens, so keep
+                        # thinking off to guarantee a non-empty verdict.
+                        route_request["thinking_enabled"] = False
+                        response = await get_llm_for(role, **route_request)
                         if not response.strip():
                             raise RuntimeError("empty intro review response")
                         break
@@ -482,7 +460,7 @@ class GatingCog(commands.Cog):
                         last_error = e
                         logger.warning(
                             "GatingCog: intro review route %s/%s failed for %s: %s",
-                            client_name, model, message.author, e,
+                            resolved.client, resolved.model, message.author, e,
                         )
                 else:
                     raise RuntimeError("all intro review routes failed") from last_error

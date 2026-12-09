@@ -32,7 +32,23 @@ def _install_llm_stub() -> None:
     llm_module.get_llm_response = get_llm_response
     llm_module.ClaudeClient = ClaudeClient
     llm_module.DeepSeekClient = DeepSeekClient
+    llm_module.SUPPORTED_CLIENTS = {
+        "claude": ClaudeClient,
+        "deepseek": DeepSeekClient,
+        "openai": DeepSeekClient,
+        "openrouter": DeepSeekClient,
+        "gemini": DeepSeekClient,
+    }
     sys.modules["src.common.llm"] = llm_module
+
+    # Load the *real* central routing layer so routing behaves like production.
+    routing_spec = importlib.util.spec_from_file_location(
+        "src.common.llm.routing", REPO_ROOT / "src" / "common" / "llm" / "routing.py"
+    )
+    routing_module = importlib.util.module_from_spec(routing_spec)
+    sys.modules["src.common.llm.routing"] = routing_module
+    routing_spec.loader.exec_module(routing_module)
+    llm_module.routing = routing_module
 
     claude_client_module = types.ModuleType("src.common.llm.claude_client")
     claude_client_module.ClaudeClient = ClaudeClient

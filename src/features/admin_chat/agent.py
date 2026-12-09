@@ -5,14 +5,13 @@ Follows the Arnold pattern:
 2. If the model calls tools, execute them and feed results back
 3. Repeat until the model calls the 'reply' tool
 """
-import os
 import json
 import logging
 from dataclasses import dataclass
 from typing import List, Dict, Any, Optional
 from dotenv import load_dotenv
 
-from src.common.llm.deepseek_client import DeepSeekClient
+from src.common.llm.routing import make_client, route
 from .tools import TOOLS, execute_tool
 
 # Tools that already post user-visible output directly to a Discord channel.
@@ -271,58 +270,41 @@ class AdminChatAgent:
         self.sharer = sharer
         self._abort_requested: dict[int, bool] = {}
 
-        # Optional injection (e.g. the support cog's OpenRouter client);
-        # defaults preserve the admin-chat DeepSeek behavior exactly.
-        self.client = client if client is not None else DeepSeekClient()
-        self.model = model or os.getenv("ADMIN_CHAT_MODEL", "deepseek-v4-pro")
+        # Optional injection (e.g. the support cog's routed client);
+        # defaults come from the central LLM routing module.
+        self.client = client if client is not None else make_client("admin_chat")
+        self.model = model or route("admin_chat").model
         # Cached non-default LLM client for live-update feedback turns
-        # (e.g. GPT Sol via LIVE_UPDATE_FEEDBACK_CLIENT=openai).
+        # (role "feedback", e.g. via LLM_FEEDBACK_CLIENT=openai).
         self._feedback_client = None
         self._feedback_client_name: Optional[str] = None
 
     def _resolve_feedback_llm(self) -> tuple:
         """Return (client, model) for live-update feedback sense-check turns.
 
-        Configurable via env:
-        - LIVE_UPDATE_FEEDBACK_MODEL   — model name (default: ADMIN_CHAT_MODEL)
-        - LIVE_UPDATE_FEEDBACK_CLIENT  — provider key: deepseek (default) |
-          openai (GPT Sol) | claude | gemini
-
-        Falls back to the admin-chat client/model when unset or when the
-        provider cannot be initialized, so feedback turns never break.
+        The ``feedback`` role (``LLM_FEEDBACK_*`` env) drives this. When it
+        resolves to the same provider as admin chat we reuse the admin-chat
+        client; otherwise a dedicated client is built once and cached. If that
+        client cannot be initialized we fall back to the admin-chat
+        client/model, so feedback turns never break.
         """
-        model = os.getenv("LIVE_UPDATE_FEEDBACK_MODEL") or self.model
-        client_name = (os.getenv("LIVE_UPDATE_FEEDBACK_CLIENT") or "deepseek").strip().lower()
-        if client_name in ("", "deepseek"):
+        resolved = route("feedback")
+        model = resolved.model
+        client_name = resolved.client
+        if client_name == route("admin_chat").client:
             return self.client, model
         if self._feedback_client is None or self._feedback_client_name != client_name:
-            # Lazy import: the tests conftest stubs src.common.llm as a
-            # namespace module without SUPPORTED_CLIENTS; fall back to {} there.
             try:
-                from src.common.llm import SUPPORTED_CLIENTS
+                self._feedback_client = make_client("feedback")
+                self._feedback_client_name = client_name
             except Exception:
-                SUPPORTED_CLIENTS = {}
-            client_class = SUPPORTED_CLIENTS.get(client_name)
-            if client_class is None:
-                logger.error(
-                    "[AdminChat] Unknown LIVE_UPDATE_FEEDBACK_CLIENT=%r — "
-                    "falling back to deepseek for feedback turns",
+                logger.exception(
+                    "[AdminChat] Failed to init feedback client %r — "
+                    "falling back to the admin-chat client",
                     client_name,
                 )
                 self._feedback_client = None
                 self._feedback_client_name = None
-            else:
-                try:
-                    self._feedback_client = client_class()
-                    self._feedback_client_name = client_name
-                except Exception:
-                    logger.exception(
-                        "[AdminChat] Failed to init feedback client %r — "
-                        "falling back to deepseek",
-                        client_name,
-                    )
-                    self._feedback_client = None
-                    self._feedback_client_name = None
         return (self._feedback_client or self.client), model
 
     def request_abort(self, user_id: int):
@@ -684,8 +666,8 @@ class AdminChatAgent:
                     system += "\n\n## Channel Guidance\n\n" + channel_context['channel_guidance']
 
                 # Live-update feedback turns run on their own configured LLM
-                # (e.g. GPT Sol via LIVE_UPDATE_FEEDBACK_CLIENT=openai) — everything
-                # else keeps the admin-chat client/model.
+                # (role "feedback" via LLM_FEEDBACK_*) — everything else keeps
+                # the admin-chat client/model.
                 active_client = self.client
                 active_model = self.model
                 if channel_context and channel_context.get('live_update_topic'):

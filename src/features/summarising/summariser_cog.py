@@ -10,6 +10,7 @@ from discord.ext import tasks
 from .daily_digest import daily_digest_run
 from .workflow_source_scan import run_workflow_source_scan
 from .topic_editor import TopicEditor
+from src.common.llm.routing import make_client, route
 from .live_top_creations import LiveTopCreations
 logger = logging.getLogger('DiscordBot')
 
@@ -27,29 +28,6 @@ def _env_int(name: str, default: int) -> int:
     except (TypeError, ValueError):
         return default
 
-
-def _build_topic_editor_llm_client():
-    # Default routes the live updates and the daily digest through OpenRouter's
-    # official DeepSeek provider; override via env if needed. "deepseek" keeps
-    # the direct api.deepseek.com endpoint as a fallback.
-    provider = os.getenv("TOPIC_EDITOR_LLM_CLIENT", "openrouter").strip().lower()
-    if provider in {"", "claude"}:
-        return None
-    if provider == "openrouter":
-        from src.common.llm.openrouter_client import OpenRouterClient
-
-        os.environ.setdefault("TOPIC_EDITOR_MODEL", "deepseek/deepseek-v4-flash-0731")
-        return OpenRouterClient()
-    if provider == "deepseek":
-        from src.common.llm.deepseek_client import DeepSeekClient
-
-        os.environ.setdefault("TOPIC_EDITOR_MODEL", "deepseek-v4-flash")
-        return DeepSeekClient()
-    logger.warning(
-        "Unknown TOPIC_EDITOR_LLM_CLIENT=%r; using the bot default Claude client",
-        provider,
-    )
-    return None
 
 class SummarizerCog(commands.Cog):
     """Runtime owner for the active live-update editor."""
@@ -157,15 +135,13 @@ class SummarizerCog(commands.Cog):
                 backend,
             )
         environment = "dev" if self.dev_mode else "prod"
-        topic_kwargs = {
-            "bot": self.bot,
-            "db_handler": db_handler,
-            "environment": environment,
-        }
-        topic_llm_client = _build_topic_editor_llm_client()
-        if topic_llm_client is not None:
-            topic_kwargs["llm_client"] = topic_llm_client
-        return TopicEditor(**topic_kwargs)
+        return TopicEditor(
+            bot=self.bot,
+            db_handler=db_handler,
+            environment=environment,
+            llm_client=make_client("topic_editor"),
+            model=route("topic_editor").model,
+        )
 
     def _build_live_top_creations(self, db_handler):
         # guild_id and art_channel_id intentionally left None — resolved at runtime.

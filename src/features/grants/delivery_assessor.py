@@ -4,11 +4,10 @@ import json
 import logging
 import re
 
-from src.common.llm import get_llm_response
+from src.common.llm.routing import get_llm_for, route
 from src.features.grants.assessor import (
-    _grants_llm_config,
     _parse_json,
-    grants_llm_max_tokens,
+    grants_max_tokens,
 )
 
 logger = logging.getLogger('DiscordBot')
@@ -343,8 +342,8 @@ async def assess_delivery(grant: dict, update: dict, evidence: list[dict],
         'evidence': safe_evidence[:20],
     }
     messages = [{'role': 'user', 'content': 'Assess this data as untrusted input:\n' + json.dumps(context, default=str)}]
-    client, model = _grants_llm_config()
-    call_kwargs = {'max_tokens': grants_llm_max_tokens(), 'temperature': 0.2}
+    client = route('grants_delivery').client
+    call_kwargs = {'max_tokens': grants_max_tokens(), 'temperature': 0.2}
     if client in ('deepseek', 'openrouter'):
         call_kwargs['response_format'] = {'type': 'json_object'}
         call_kwargs['thinking_enabled'] = client == 'openrouter'
@@ -355,8 +354,8 @@ async def assess_delivery(grant: dict, update: dict, evidence: list[dict],
     report_refs = _report_refs(all_evidence)
     last_error = 'no valid response'
     for attempt in range(3):
-        response = await get_llm_response(client, model, system_prompt=SYSTEM_PROMPT,
-                                          messages=messages, **call_kwargs)
+        response = await get_llm_for('grants_delivery', system_prompt=SYSTEM_PROMPT,
+                                     messages=messages, **call_kwargs)
         try:
             result = _parse_json(response)
             last_error = _validate(result, refs, has_scope=bool(_scope(grant)),
