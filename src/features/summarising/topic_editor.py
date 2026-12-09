@@ -1341,12 +1341,16 @@ class TopicEditor:
             + str(self.actor_brief).strip()
         )
 
-    # Known model presets for enrichment — image models for image understanding,
-    # video models for video understanding.  We loop over all four so any cached
-    # row produced by the dispatcher is surfaced in the initial payload.
-    _IMAGE_MODEL_PRESETS = ("gemini-2.5-flash", "gemini-2.5-pro", "gemini-3.1-flash-lite", "gpt-4o-mini", "gpt-5.4")
+    # Known model presets for enrichment — the image model the dispatcher
+    # writes with (resolved from routing), plus the video models. We loop over
+    # all of them so any cached row is surfaced in the initial payload.
     _VIDEO_MODEL_PRESETS = ("gemini-2.5-flash", "gemini-2.5-pro", "gemini-3.1-flash-lite")
-    _ALL_MODEL_PRESETS = _IMAGE_MODEL_PRESETS + _VIDEO_MODEL_PRESETS
+
+    def _all_model_presets(self) -> tuple:
+        """Every model a cached understanding row could have been written with."""
+        from src.common.vision_clients import image_understanding_model
+
+        return (image_understanding_model(),) + self._VIDEO_MODEL_PRESETS
 
     def _build_initial_user_payload(
         self,
@@ -1445,7 +1449,7 @@ class TopicEditor:
 
         results: List[Dict[str, Any]] = []
         for idx in range(len(attachments)):
-            for model in self._ALL_MODEL_PRESETS:
+            for model in self._all_model_presets():
                 try:
                     row = self.db.get_message_media_understanding(
                         message_id, idx, model
@@ -2889,12 +2893,12 @@ class TopicEditor:
     _VISION_COST_IMAGE = 0.01
     _VISION_COST_VIDEO = 0.05
 
-    # mode → model mapping. Images + videos both run on Gemini 2.5-flash —
-    # the model whose classification + audio_read the editorial loop relies on
-    # (flash-lite variants were cheaper but misclassified kind 0-1/3 and lost
-    # lyric transcription; reverted 2026-08-11). OpenAI gpt-4o-mini remains
-    # the image fallback only (OpenAI credits were exhausted).
-    _IMAGE_MODEL_MAP = {"fast": "gemini-2.5-flash", "best": "gemini-2.5-flash"}
+    # Videos run on Gemini 2.5-flash — the model whose classification +
+    # audio_read the editorial loop relies on (flash-lite variants were cheaper
+    # but misclassified kind 0-1/3 and lost lyric transcription; reverted
+    # 2026-08-11). Images run on the Modal DeepSeek V4.1 Flash model (routing
+    # role ``image_understanding``), which is vision-capable, so Gemini is now
+    # needed for video only.
     _VIDEO_MODEL_MAP = {"fast": "gemini-2.5-flash", "best": "gemini-2.5-flash"}
 
     def _dispatch_understand_media(
@@ -2928,8 +2932,8 @@ class TopicEditor:
 
         from src.common.vision_clients import (
             describe_image,
-            describe_image_gemini,
             describe_video,
+            image_understanding_model,
             _sha256,
         )
 
@@ -3007,7 +3011,7 @@ class TopicEditor:
 
         # model preset
         if media_kind == "image":
-            model = self._IMAGE_MODEL_MAP.get(mode, "gemini-2.5-flash")
+            model = image_understanding_model()
         else:
             model = self._VIDEO_MODEL_MAP.get(mode, "gemini-2.5-flash")
 
@@ -3090,20 +3094,11 @@ class TopicEditor:
                 ),
             }
 
-        # (g) call vision API — images on Gemini first (OpenAI fallback),
-        # videos on Gemini (same as before).
+        # (g) call vision API — images on Modal DeepSeek V4.1 Flash (vision),
+        # videos on Gemini (the only provider wired up here that takes video).
         try:
             if media_kind == "image":
-                try:
-                    understanding = describe_image_gemini(media_bytes, model)
-                except Exception as gemini_exc:
-                    # Fall back to OpenAI only if Gemini is genuinely
-                    # unavailable (e.g. GEMINI_API_KEY unset); if both fail,
-                    # surface the Gemini error (the primary path).
-                    try:
-                        understanding = describe_image(media_bytes, "gpt-4o-mini")
-                    except Exception:
-                        raise gemini_exc
+                understanding = describe_image(media_bytes)
             else:
                 understanding = describe_video(media_bytes, model)
         except Exception as exc:

@@ -118,7 +118,7 @@ def main() -> None:
     parser.add_argument("--guild-id", type=int, default=1076117621407223829)
     parser.add_argument("--last-hours", type=float, default=12)
     parser.add_argument("--actor", choices=["mock", "deepseek"], default="deepseek")
-    parser.add_argument("--model", default="deepseek-v4-pro")
+    parser.add_argument("--model", default="deepseek-ai/DeepSeek-V4.1-Flash-1017")
     parser.add_argument("--limit", type=int, default=1000)
     parser.add_argument("--out-root", default="/tmp/topic-editor-real-window")
     parser.add_argument("--env-file", action="append", default=[str(Path.home() / ".hermes" / ".env")])

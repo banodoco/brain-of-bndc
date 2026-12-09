@@ -624,13 +624,13 @@ def test_daily_digest_run_uses_curated_items_end_to_end():
             environment="prod",
             now=datetime(2026, 5, 24, tzinfo=timezone.utc),
             llm_client=llm,
-            model="deepseek-v4-pro",
+            model="deepseek-ai/DeepSeek-V4.1-Flash-1017",
         )
     )
 
     assert result["status"] == "ok"
     assert result["items_posted"] == 1
-    assert llm.calls and llm.calls[0]["model"] == "deepseek-v4-pro"
+    assert llm.calls and llm.calls[0]["model"] == "deepseek-ai/DeepSeek-V4.1-Flash-1017"
 
     # header first (dash format), story headline after, footer last
     assert channel.sends[0]["content"].startswith("# Daily Update - ")

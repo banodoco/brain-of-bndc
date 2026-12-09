@@ -28,9 +28,15 @@ from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
 DEFAULT_CLIENT = "deepseek"
-DEFAULT_MODEL = "deepseek-v4-pro"
+DEFAULT_MODEL = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
 DEFAULT_THINKING = True
 DEFAULT_REASONING_EFFORT = "high"
+
+# Endpoint for the DeepSeek client family. Modal serves V4.1 Flash; override
+# with DEEPSEEK_BASE_URL.
+DEFAULT_BASE_URL = (
+    "https://peteromallet--ep-deepseek-v4-1-flash-server.us-west.modal.direct/v1"
+)
 
 # Clients whose request layer understands reasoning controls. Others (claude,
 # gemini) must not receive these kwargs or their SDKs reject the request.
@@ -52,6 +58,7 @@ ROLES = (
     "live_update_social",
     "dispute",
     "social_copy",
+    "image_understanding",
 )
 
 
@@ -67,6 +74,11 @@ def _clean(value: Optional[str]) -> Optional[str]:
         return None
     value = value.strip()
     return value or None
+
+
+def base_url() -> str:
+    """Base URL for the DeepSeek / OpenAI-compatible endpoint."""
+    return (_clean(os.getenv("DEEPSEEK_BASE_URL")) or DEFAULT_BASE_URL).rstrip("/")
 
 
 @dataclass(frozen=True)

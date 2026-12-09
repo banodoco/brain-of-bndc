@@ -167,3 +167,71 @@ def test_client_base_url_defaults_to_modal_and_honors_env_override(monkeypatch):
     monkeypatch.setenv("DEEPSEEK_BASE_URL", "https://example.test/v1")
     overridden = deepseek_module.DeepSeekClient()
     assert str(overridden.client.base_url).rstrip("/") == "https://example.test/v1"
+
+
+def _capture_client(module, captured):
+    class _Completions:
+        async def create(self, **params):
+            captured.update(params)
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        finish_reason="stop",
+                        message=SimpleNamespace(
+                            role="assistant", content="ok", tool_calls=None
+                        ),
+                    )
+                ],
+                usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1),
+            )
+
+    client = module.DeepSeekClient.__new__(module.DeepSeekClient)
+    client.client = SimpleNamespace(chat=SimpleNamespace(completions=_Completions()))
+    return client
+
+
+def test_generate_chat_completion_sends_reasoning_effort(monkeypatch):
+    """The reasoning knobs must reach the wire, not merely the helper."""
+    import asyncio
+
+    deepseek_module = _load_deepseek_under_test()
+    monkeypatch.delenv("LLM_REASONING_EFFORT", raising=False)
+    monkeypatch.setenv("LLM_THINKING_ENABLED", "true")
+
+    captured = {}
+    client = _capture_client(deepseek_module, captured)
+
+    out = asyncio.run(
+        client.generate_chat_completion(
+            model="deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            system_prompt="s",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=16,
+        )
+    )
+
+    assert out == "ok"
+    # The Modal server reasons only when ``reasoning_effort`` is present.
+    assert captured["reasoning_effort"] == "high"
+    assert captured["model"] == "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+
+
+def test_generate_chat_completion_turns_reasoning_off_when_thinking_disabled(monkeypatch):
+    import asyncio
+
+    deepseek_module = _load_deepseek_under_test()
+    monkeypatch.delenv("LLM_REASONING_EFFORT", raising=False)
+
+    captured = {}
+    client = _capture_client(deepseek_module, captured)
+
+    asyncio.run(
+        client.generate_chat_completion(
+            model="deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            system_prompt="s",
+            messages=[{"role": "user", "content": "hi"}],
+            thinking_enabled=False,
+        )
+    )
+
+    assert captured["reasoning_effort"] == "none"

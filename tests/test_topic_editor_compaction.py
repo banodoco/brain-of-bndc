@@ -380,7 +380,7 @@ def test_summariser_cog_builds_editor_from_routing(monkeypatch):
     monkeypatch.setattr(
         summariser_cog_module,
         "route",
-        lambda role: SimpleNamespace(model="deepseek-v4-pro"),
+        lambda role: SimpleNamespace(model="deepseek-ai/DeepSeek-V4.1-Flash-1017"),
     )
 
     captured = {}
@@ -398,7 +398,7 @@ def test_summariser_cog_builds_editor_from_routing(monkeypatch):
     summariser_cog_module.SummarizerCog._build_live_update_editor(FakeSelf(), db_handler="db")
 
     assert captured["llm_client"] is sentinel_client
-    assert captured["model"] == "deepseek-v4-pro"
+    assert captured["model"] == "deepseek-ai/DeepSeek-V4.1-Flash-1017"
     assert captured["environment"] == "prod"
 
 

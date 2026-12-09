@@ -22,9 +22,16 @@ def _clear_llm_env(monkeypatch):
 def test_defaults_are_modal_deepseek_high():
     r = routing.route("topic_editor")
     assert r.client == "deepseek"
-    assert r.model == "deepseek-v4-pro"
+    assert r.model == "deepseek-ai/DeepSeek-V4.1-Flash-1017"
     assert r.thinking is True
     assert r.reasoning_effort == "high"
+
+
+def test_image_understanding_role_inherits_the_global_model():
+    """Vision reads its model from the same routing table as text."""
+    assert routing.route("image_understanding").model == routing.route(
+        "topic_editor"
+    ).model
 
 
 def test_global_env_overrides_every_role(monkeypatch):

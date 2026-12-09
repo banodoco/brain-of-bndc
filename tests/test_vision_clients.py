@@ -46,8 +46,8 @@ VALID_VIDEO_JSON = json.dumps(
     }
 )
 
-FAKE_OPENAI_RESPONSE = {
-    "output_text": VALID_IMAGE_JSON,
+FAKE_CHAT_RESPONSE = {
+    "choices": [{"message": {"content": VALID_IMAGE_JSON}}],
 }
 
 
@@ -104,42 +104,71 @@ def _fake_genai_module():
 
 
 class TestDescribeImage:
-    def test_returns_structured_json(self, monkeypatch):
-        """describe_image returns a dict with all expected keys."""
-        monkeypatch.setenv("OPENAI_API_KEY", "sk-fake-test-key")
-        with patch.object(
-            vision_clients, "urlopen", return_value=_fake_urlopen_bytes_response(FAKE_OPENAI_RESPONSE)
-        ):
+    def test_posts_chat_completion_and_returns_structured_json(self, monkeypatch):
+        """describe_image posts to the Modal DeepSeek chat-completions API."""
+        monkeypatch.setenv("DEEPSEEK_API_KEY", "wk-fake-test-key")
+        captured = {}
+
+        def _capture(request, timeout):
+            captured["url"] = request.full_url
+            captured["auth"] = request.get_header("Authorization")
+            captured["body"] = json.loads(request.data.decode("utf-8"))
+            return _fake_urlopen_bytes_response(FAKE_CHAT_RESPONSE)
+
+        with patch.object(vision_clients, "urlopen", _capture):
             result = vision_clients.describe_image(
                 b"\xff\xd8\xff\xe0\x00\x10JFIF",  # minimal JPEG header
-                model="gpt-4o-mini",
+                model="deepseek-ai/DeepSeek-V4.1-Flash-1017",
             )
+
         assert isinstance(result, dict)
         assert result["kind"] == "generation"
-        assert result["subject"] == "A cyberpunk alleyway at night"
-        assert result["technical_signal"] == "sharp focus, good lighting, coherent composition"
         assert result["aesthetic_quality"] == 7
-        assert result["discriminator_notes"] == "Compelling for a generative-art roundup."
+        assert captured["url"].endswith("/chat/completions")
+        assert captured["auth"] == "Bearer wk-fake-test-key"
+        assert captured["body"]["model"] == "deepseek-ai/DeepSeek-V4.1-Flash-1017"
 
-    def test_accepts_bytes_and_url(self, monkeypatch):
-        """describe_image handles both raw bytes and URL strings."""
-        monkeypatch.setenv("OPENAI_API_KEY", "sk-fake-test-key")
+        # The triage schema is enforced server-side, not just by the prompt.
+        response_format = captured["body"]["response_format"]
+        assert response_format["type"] == "json_schema"
+        assert response_format["json_schema"]["schema"] == vision_clients.IMAGE_RESPONSE_SCHEMA
+
+        content = captured["body"]["messages"][0]["content"]
+        assert content[0]["type"] == "text"
+        assert content[1]["type"] == "image_url"
+        assert content[1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+
+    def test_accepts_bytes_path_and_url(self, monkeypatch, tmp_path):
+        """describe_image handles raw bytes, a Path and a URL string."""
+        monkeypatch.setenv("DEEPSEEK_API_KEY", "wk-fake-test-key")
+        image_path = tmp_path / "shot.png"
+        image_path.write_bytes(b"\x89PNG\r\n\x1a\n")
+
         with patch.object(
-            vision_clients, "urlopen", return_value=_fake_urlopen_bytes_response(FAKE_OPENAI_RESPONSE)
+            vision_clients, "urlopen", return_value=_fake_urlopen_bytes_response(FAKE_CHAT_RESPONSE)
         ):
-            # bytes input
-            result_bytes = vision_clients.describe_image(
-                b"\xff\xd8\xff\xe0\x00\x10JFIF",
-                model="gpt-4o-mini",
+            assert vision_clients.describe_image(b"\xff\xd8")["kind"] == "generation"
+            assert vision_clients.describe_image(image_path)["kind"] == "generation"
+            assert (
+                vision_clients.describe_image("https://cdn.example.com/photo.jpg")["kind"]
+                == "generation"
             )
-            assert result_bytes["kind"] == "generation"
 
-            # URL string input
-            result_url = vision_clients.describe_image(
-                "https://example.com/photo.jpg",
-                model="gpt-4o-mini",
-            )
-            assert result_url["kind"] == "generation"
+    def test_model_defaults_to_the_routing_role(self, monkeypatch):
+        """With no explicit model, the image_understanding route decides."""
+        monkeypatch.setenv("DEEPSEEK_API_KEY", "wk-fake-test-key")
+        monkeypatch.setenv("LLM_IMAGE_UNDERSTANDING_MODEL", "custom-vision-model")
+        captured = {}
+
+        def _capture(request, timeout):
+            captured["model"] = json.loads(request.data.decode("utf-8"))["model"]
+            return _fake_urlopen_bytes_response(FAKE_CHAT_RESPONSE)
+
+        with patch.object(vision_clients, "urlopen", _capture):
+            vision_clients.describe_image(b"\xff\xd8")
+
+        assert captured["model"] == "custom-vision-model"
+        assert vision_clients.image_understanding_model() == "custom-vision-model"
 
 
 class TestDescribeVideo:
@@ -218,30 +247,16 @@ class TestMissingSDK:
         importlib.reload(vc)
         # If we got here without ImportError, the module loads lazily.
 
-    def test_describe_image_raises_at_call_time(self, monkeypatch):
-        """describe_image raises ModuleNotFoundError when openai is unavailable."""
-        monkeypatch.setenv("OPENAI_API_KEY", "sk-fake-test-key")
+    def test_describe_image_requires_deepseek_key(self, monkeypatch):
+        """describe_image fails fast, with no HTTP, when no key is configured."""
+        monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
 
-        # Remove the cached _openai from module globals if present.
-        monkeypatch.delitem(vision_clients.__dict__, "_openai", raising=False)
+        def _no_requests(*_args, **_kwargs):
+            raise AssertionError("describe_image must not issue a request")
 
-        # Make 'import openai' fail.
-        import builtins
-
-        orig_import = builtins.__import__
-
-        def _fail_openai(name, *args, **kwargs):
-            if name == "openai":
-                raise ModuleNotFoundError("No module named 'openai'")
-            return orig_import(name, *args, **kwargs)
-
-        monkeypatch.setattr(builtins, "__import__", _fail_openai)
-
-        with pytest.raises(ModuleNotFoundError, match="openai package is required"):
-            vision_clients.describe_image(b"\xff\xd8", model="gpt-4o-mini")
-
-        # Restore module state
-        vision_clients.__dict__.pop("_openai", None)
+        with patch.object(vision_clients, "urlopen", _no_requests):
+            with pytest.raises(RuntimeError, match="DEEPSEEK_API_KEY is not set"):
+                vision_clients.describe_image(b"\xff\xd8")
 
     def test_describe_video_raises_at_call_time(self, monkeypatch):
         """describe_video raises ModuleNotFoundError when google-genai is unavailable."""
@@ -275,8 +290,8 @@ class TestMissingSDK:
 
 class TestRetryOnce:
     def test_retries_once_on_transient_image(self, monkeypatch):
-        """describe_image retries once when first call raises a transient error."""
-        monkeypatch.setenv("OPENAI_API_KEY", "sk-fake-test-key")
+        """describe_image retries once when the first call fails transiently."""
+        monkeypatch.setenv("DEEPSEEK_API_KEY", "wk-fake-test-key")
 
         call_count = 0
 
@@ -285,13 +300,10 @@ class TestRetryOnce:
             call_count += 1
             if call_count == 1:
                 raise OSError("Connection timed out")
-            return _fake_urlopen_bytes_response(FAKE_OPENAI_RESPONSE)
+            return _fake_urlopen_bytes_response(FAKE_CHAT_RESPONSE)
 
         with patch.object(vision_clients, "urlopen", _flaky_urlopen):
-            result = vision_clients.describe_image(
-                b"\xff\xd8\xff\xe0\x00\x10JFIF",
-                model="gpt-4o-mini",
-            )
+            result = vision_clients.describe_image(b"\xff\xd8\xff\xe0\x00\x10JFIF")
 
         assert call_count == 2
         assert result["kind"] == "generation"
@@ -350,7 +362,7 @@ class TestRetryOnce:
 
     def test_does_not_retry_on_permanent_error(self, monkeypatch):
         """describe_image does NOT retry on permanent (non-transient) errors."""
-        monkeypatch.setenv("OPENAI_API_KEY", "sk-fake-test-key")
+        monkeypatch.setenv("DEEPSEEK_API_KEY", "wk-fake-test-key")
 
         call_count = 0
 
@@ -361,9 +373,6 @@ class TestRetryOnce:
 
         with patch.object(vision_clients, "urlopen", _fatal_urlopen):
             with pytest.raises(RuntimeError):
-                vision_clients.describe_image(
-                    b"\xff\xd8\xff\xe0\x00\x10JFIF",
-                    model="gpt-4o-mini",
-                )
+                vision_clients.describe_image(b"\xff\xd8\xff\xe0\x00\x10JFIF")
 
         assert call_count == 1  # never retried

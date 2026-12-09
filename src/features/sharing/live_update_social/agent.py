@@ -399,17 +399,27 @@ class LiveUpdateSocialAgent:
     # ── propose-mode media understanding (cache read) ────────────────
 
     # Models the topic editor uses when it understands media during the
-    # editorial pass. We read whatever is already cached — never re-run
-    # Gemini in the social loop. Images and videos both run on Gemini
-    # 2.5-flash now; the flash-lite / gpt-* names remain for rows cached
-    # during the brief 3.1-flash-lite experiment (2026-08-11).
+    # editorial pass. We read whatever is already cached — never re-run a
+    # vision call in the social loop. Videos run on Gemini 2.5-flash; images
+    # run on the Modal DeepSeek model. The older Gemini / gpt-* names remain
+    # so rows cached before the switch still surface.
     _CACHED_VIDEO_MODELS = (
         "gemini-2.5-flash", "gemini-2.5-pro", "gemini-3.1-flash-lite",
     )
-    _CACHED_IMAGE_MODELS = (
+    _LEGACY_CACHED_IMAGE_MODELS = (
         "gemini-2.5-flash", "gemini-2.5-pro", "gemini-3.1-flash-lite",
         "gpt-4o-mini", "gpt-5.4",
     )
+
+    def _cached_models(self) -> tuple:
+        """Model names to scan for a cached media understanding."""
+        from src.common.vision_clients import image_understanding_model
+
+        return (
+            (image_understanding_model(),)
+            + self._CACHED_VIDEO_MODELS
+            + self._LEGACY_CACHED_IMAGE_MODELS
+        )
 
     async def _understand_media_for_propose(
         self,
@@ -469,7 +479,7 @@ class LiveUpdateSocialAgent:
             found = None
             used_index = 0
             for attachment_index in range(4):
-                for model in self._CACHED_VIDEO_MODELS + self._CACHED_IMAGE_MODELS:
+                for model in self._cached_models():
                     try:
                         found = self.db_handler.get_message_media_understanding(
                             int(sid),
@@ -1188,7 +1198,7 @@ class LiveUpdateSocialAgent:
             cleaned = re.sub(r"\n?```\s*$", "", cleaned).strip()
 
         # XML-style envelope the model emits instead of JSON (observed on
-        # deepseek-v4-pro). Both common variants are handled:
+        # DeepSeek V4.1 Flash). Both common variants are handled:
         #   <tool_call><tool_name>X</tool_name><arguments>{...}</arguments></tool_call>
         #   <tool_calls><invoke name="X"><parameter name="k">v</parameter></invoke></tool_calls>
         xml_name_match = re.search(

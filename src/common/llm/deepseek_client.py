@@ -16,12 +16,10 @@ from typing import Any, Dict, List, Sequence, Union
 from openai import AsyncOpenAI
 
 from .base_client import BaseLLMClient
+from .routing import base_url
 
 logger = logging.getLogger(__name__)
 
-MODAL_DEEPSEEK_BASE_URL = (
-    "https://peteromallet--ep-deepseek-v4-1-flash-server.us-west.modal.direct/v1"
-)
 DEFAULT_REASONING_EFFORT = "high"
 
 
@@ -32,8 +30,7 @@ class DeepSeekClient(BaseLLMClient):
         api_key = os.getenv("DEEPSEEK_API_KEY")
         if not api_key:
             raise ValueError("DEEPSEEK_API_KEY not found in environment")
-        base_url = os.getenv("DEEPSEEK_BASE_URL", MODAL_DEEPSEEK_BASE_URL)
-        self.client = AsyncOpenAI(api_key=api_key, base_url=base_url)
+        self.client = AsyncOpenAI(api_key=api_key, base_url=base_url())
 
     async def generate_chat_completion(
         self,
@@ -84,6 +81,8 @@ class DeepSeekClient(BaseLLMClient):
             thinking_enabled = getattr(
                 self, "default_thinking_enabled", _env_flag("LLM_THINKING_ENABLED", True)
             )
+
+        self._apply_reasoning(params, reasoning_effort, thinking_enabled)
 
         response = await self.client.chat.completions.create(**params)
         if tools:

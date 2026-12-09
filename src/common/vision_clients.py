@@ -1,8 +1,11 @@
 """
 Vision clients for image and video understanding.
 
-Image:  Gemini SDK (google-genai), model gemini-2.5-flash (OpenAI fallback: gpt-4o-mini).
-Video:  Gemini SDK (google-genai), model gemini-2.5-flash.
+Image:  Modal-served DeepSeek V4.1 Flash (OpenAI-compatible chat completions
+        with a strict ``json_schema`` response format). The model name comes
+        from ``src/common/llm/routing.py`` role ``image_understanding``.
+Video:  Gemini SDK (google-genai), model gemini-2.5-flash — Gemini is the only
+        provider wired up here that accepts video, so video stays on Gemini.
 
 Lazy SDK imports — nothing fails at import-time when the optional packages
 are missing; the error surfaces at call-time with a clear message.
@@ -14,6 +17,7 @@ import base64
 import hashlib
 import json
 import mimetypes
+import os
 import tempfile
 import time
 from pathlib import Path
@@ -157,7 +161,7 @@ DEFAULT_VIDEO_QUERY = (
 
 
 # ---------------------------------------------------------------------------
-# OpenAI Responses API helpers (image)
+# Image helpers (data-URL resolution + Modal DeepSeek call)
 # ---------------------------------------------------------------------------
 
 def _resolve_image_data(image_bytes_or_url: Any) -> str:
@@ -187,42 +191,48 @@ def _resolve_image_data(image_bytes_or_url: Any) -> str:
     return f"data:{media_type};base64,{data}"
 
 
-def _call_openai_responses(
+def image_understanding_model() -> str:
+    """Model for image understanding (routing role ``image_understanding``)."""
+    from src.common.llm.routing import route
+
+    return route("image_understanding").model
+
+
+def _call_deepseek_image(
     *,
     api_key: str,
+    endpoint: str,
     model: str,
     image_data_url: str,
     query: str,
     timeout: int = 120,
 ) -> dict[str, Any]:
+    """POST one image to the Modal-served DeepSeek chat-completions API."""
     payload: dict[str, Any] = {
         "model": model,
-        "input": [
+        "messages": [
             {
                 "role": "user",
                 "content": [
-                    {"type": "input_text", "text": query},
-                    {
-                        "type": "input_image",
-                        "image_url": image_data_url,
-                        "detail": "low",
-                    },
+                    {"type": "text", "text": query},
+                    {"type": "image_url", "image_url": {"url": image_data_url}},
                 ],
             }
         ],
-        "max_output_tokens": 700,
-        "text": {
-            "format": {
-                "type": "json_schema",
+        "max_tokens": 2048,
+        "temperature": 0,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
                 "name": "image_understanding",
                 "schema": IMAGE_RESPONSE_SCHEMA,
                 "strict": True,
-            }
+            },
         },
     }
 
     request = Request(
-        "https://api.openai.com/v1/responses",
+        f"{endpoint}/chat/completions",
         data=json.dumps(payload).encode("utf-8"),
         headers={
             "Authorization": f"Bearer {api_key}",
@@ -236,35 +246,21 @@ def _call_openai_responses(
     except HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
         raise RuntimeError(
-            f"OpenAI API error {exc.code}: {detail}"
+            f"DeepSeek vision API error {exc.code}: {detail}"
         ) from exc
     except URLError as exc:
         raise RuntimeError(f"Network error: {exc}") from exc
 
 
-def _parse_openai_response(response: dict[str, Any]) -> dict[str, Any]:
-    """Extract the JSON payload from a Responses API response."""
-    # Direct output_text
-    text = response.get("output_text")
-    if isinstance(text, str) and text.strip():
-        try:
-            return json.loads(text)
-        except json.JSONDecodeError:
-            pass
-
-    # Walk output blocks
-    for item in response.get("output") or []:
-        for content in item.get("content") or []:
-            raw = content.get("text")
-            if isinstance(raw, str) and raw.strip():
-                try:
-                    return json.loads(raw)
-                except json.JSONDecodeError:
-                    pass
-
-    raise RuntimeError(
-        "OpenAI response did not contain parseable JSON"
-    )
+def _parse_chat_completion(response: dict[str, Any]) -> dict[str, Any]:
+    """Extract the schema-constrained JSON payload from a chat completion."""
+    choices = response.get("choices") or []
+    if not choices:
+        raise RuntimeError("DeepSeek vision response contained no choices")
+    content = (choices[0].get("message") or {}).get("content")
+    if not isinstance(content, str) or not content.strip():
+        raise RuntimeError("DeepSeek vision response contained no content")
+    return json.loads(content)
 
 
 # ---------------------------------------------------------------------------
@@ -273,19 +269,21 @@ def _parse_openai_response(response: dict[str, Any]) -> dict[str, Any]:
 
 def describe_image(
     image_bytes_or_url: bytes | Path | str,
-    model: str,
+    model: str | None = None,
     query: str | None = None,
 ) -> dict[str, Any]:
-    """Describe an image via the OpenAI Responses API.
+    """Describe an image via the Modal-served DeepSeek V4.1 Flash endpoint.
 
     Parameters
     ----------
     image_bytes_or_url:
         Raw bytes, a ``pathlib.Path``, or a http/data URL string.
     model:
-        OpenAI model name, e.g. ``"gpt-4o-mini"`` (fallback only).
+        Override the model. Defaults to the ``image_understanding`` route in
+        ``src/common/llm/routing.py`` (``LLM_IMAGE_UNDERSTANDING_MODEL``,
+        falling back to ``LLM_MODEL``).
     query:
-        Instruction text.  Falls back to a default editorial-triage prompt.
+        Instruction text.  Falls back to the default editorial-triage prompt.
 
     Returns
     -------
@@ -293,35 +291,26 @@ def describe_image(
         Keys: ``kind``, ``subject``, ``technical_signal``,
         ``aesthetic_quality`` (0-10), ``discriminator_notes``.
     """
-    # Lazy import — fail at call-time if openai is not installed.
-    global _openai
-    if "_openai" not in globals():
-        try:
-            import openai as _openai
-        except ModuleNotFoundError:
-            raise ModuleNotFoundError(
-                "openai package is required for describe_image(). "
-                "Install it with: pip install openai"
-            )
+    from src.common.llm.routing import base_url
 
-    import os
-
-    api_key = os.environ.get("OPENAI_API_KEY", "")
+    api_key = os.environ.get("DEEPSEEK_API_KEY", "")
     if not api_key:
-        raise RuntimeError("OPENAI_API_KEY is not set")
+        raise RuntimeError("DEEPSEEK_API_KEY is not set")
 
+    resolved_model = model or image_understanding_model()
     image_data_url = _resolve_image_data(image_bytes_or_url)
     final_query = query or DEFAULT_IMAGE_QUERY
 
     for attempt in range(2):
         try:
-            response = _call_openai_responses(
+            response = _call_deepseek_image(
                 api_key=api_key,
-                model=model,
+                endpoint=base_url(),
+                model=resolved_model,
                 image_data_url=image_data_url,
                 query=final_query,
             )
-            return _parse_openai_response(response)
+            return _parse_chat_completion(response)
         except Exception as exc:
             if attempt == 1 or not _is_transient_error(exc):
                 raise
@@ -359,8 +348,6 @@ def describe_video(
                 "google-genai package is required for describe_video(). "
                 "Install it with: pip install google-genai"
             )
-
-    import os
 
     api_key = os.environ.get("GEMINI_API_KEY", "")
     if not api_key:
@@ -436,100 +423,3 @@ def describe_video(
                 video_path.unlink()
             except Exception:
                 pass
-
-
-def describe_image_gemini(
-    image_bytes_or_url: bytes | Path | str,
-    model: str,
-    query: str | None = None,
-) -> dict[str, Any]:
-    """Describe an image via the Gemini SDK (inline base64, no upload).
-
-    Mirrors ``describe_video``'s Gemini path (same SDK, same schema-driven
-    JSON config) but for images — inline data, so no file upload/poll is
-    needed. This is the OpenAI-credit-independent alternative to
-    ``describe_image`` (which bills OpenAI; the topic editor's image
-    understanding hit ``credit_balance_exhausted`` on 2026-08-11).
-
-    Parameters
-    ----------
-    image_bytes_or_url:
-        Raw bytes, a ``pathlib.Path``, or an http(s) URL string.
-    model:
-        Gemini model, e.g. ``"gemini-2.5-flash"``.
-    query:
-        Instruction text.  Falls back to the default editorial-triage prompt.
-
-    Returns
-    -------
-    dict
-        Keys: ``kind``, ``subject``, ``technical_signal``,
-        ``aesthetic_quality`` (0-10), ``discriminator_notes``.
-    """
-    global _genai, _types
-    if "_genai" not in globals():
-        try:
-            from google import genai as _genai
-            from google.genai import types as _types
-        except ModuleNotFoundError:
-            raise ModuleNotFoundError(
-                "google-genai package is required for describe_image_gemini(). "
-                "Install it with: pip install google-genai"
-            )
-
-    import os
-
-    api_key = os.environ.get("GEMINI_API_KEY", "")
-    if not api_key:
-        raise RuntimeError("GEMINI_API_KEY is not set")
-
-    # Resolve to raw bytes.
-    if isinstance(image_bytes_or_url, bytes):
-        image_bytes = image_bytes_or_url
-        mime = "image/jpeg"
-    elif isinstance(image_bytes_or_url, Path):
-        image_bytes = image_bytes_or_url.read_bytes()
-        mime = mimetypes.guess_type(image_bytes_or_url.name)[0] or "image/jpeg"
-    elif isinstance(image_bytes_or_url, str) and image_bytes_or_url.startswith(
-        ("http://", "https://")
-    ):
-        # Download bytes via urllib (same transport the OpenAI path uses).
-        request = Request(
-            image_bytes_or_url,
-            headers={"User-Agent": "Mozilla/5.0"},
-        )
-        with urlopen(request, timeout=60) as resp:
-            image_bytes = resp.read()
-        mime = resp.headers.get_content_type() or "image/jpeg"
-    else:
-        path = Path(str(image_bytes_or_url)).expanduser()
-        image_bytes = path.read_bytes()
-        mime = mimetypes.guess_type(path.name)[0] or "image/jpeg"
-
-    final_query = query or DEFAULT_IMAGE_QUERY
-    sanitized_schema = _sanitize_gemini_schema(IMAGE_RESPONSE_SCHEMA)
-
-    client = _genai.Client(api_key=api_key)
-    for attempt in range(2):
-        try:
-            response = client.models.generate_content(
-                model=model,
-                contents=[
-                    _types.Part.from_bytes(
-                        data=image_bytes,
-                        mime_type=mime,
-                    ),
-                    final_query,
-                ],
-                config=_types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=sanitized_schema,
-                ),
-            )
-            return json.loads(response.text)
-        except Exception as exc:
-            if attempt == 1 or not _is_transient_error(exc):
-                raise
-            time.sleep(1.0)
-
-    raise RuntimeError("describe_image_gemini exhausted retries")

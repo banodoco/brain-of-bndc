@@ -2,7 +2,7 @@
   {
     "message_id": 100,
     "attachment_index": 0,
-    "model": "gpt-4o-mini",
+    "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
     "understanding": {
       "kind": "image",
       "subject": "A relit generated portrait in a room",
