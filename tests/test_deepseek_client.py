@@ -123,3 +123,47 @@ def test_anthropic_like_response_handles_dict_usage_with_no_cache_fields():
     # (TopicEditor._extract_usage) treats an absent cache split as all-miss.
     assert normalized.cache_hit_input_tokens == 0
     assert normalized.cache_miss_input_tokens == 0
+
+
+def _load_deepseek_under_test():
+    _load_module("src/common/llm/base_client.py", "src.common.llm.base_client")
+    return _load_module(
+        "src/common/llm/deepseek_client.py",
+        "src.common.llm.deepseek_client_under_test",
+    )
+
+
+def test_apply_reasoning_maps_thinking_to_modal_effort():
+    deepseek_module = _load_deepseek_under_test()
+    client = deepseek_module.DeepSeekClient.__new__(deepseek_module.DeepSeekClient)
+
+    # Reasoning on (default) must send an explicit effort: the Modal server
+    # ignores DeepSeek's native ``thinking`` extra and reasons only when
+    # ``reasoning_effort`` says so.
+    enabled = {}
+    client._apply_reasoning(enabled, None, True)
+    assert enabled["reasoning_effort"] == "high"
+
+    # A per-request effort wins over the default.
+    explicit = {}
+    client._apply_reasoning(explicit, "low", True)
+    assert explicit["reasoning_effort"] == "low"
+
+    # Disabling thinking turns reasoning off even if an effort was supplied.
+    disabled = {}
+    client._apply_reasoning(disabled, "high", False)
+    assert disabled["reasoning_effort"] == "none"
+
+
+def test_client_base_url_defaults_to_modal_and_honors_env_override(monkeypatch):
+    deepseek_module = _load_deepseek_under_test()
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    monkeypatch.delenv("DEEPSEEK_BASE_URL", raising=False)
+
+    default_client = deepseek_module.DeepSeekClient()
+    assert "modal.direct" in str(default_client.client.base_url)
+    assert "deepseek-v4-1-flash" in str(default_client.client.base_url)
+
+    monkeypatch.setenv("DEEPSEEK_BASE_URL", "https://example.test/v1")
+    overridden = deepseek_module.DeepSeekClient()
+    assert str(overridden.client.base_url).rstrip("/") == "https://example.test/v1"

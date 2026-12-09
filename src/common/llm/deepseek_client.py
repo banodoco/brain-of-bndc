@@ -1,4 +1,9 @@
-"""OpenAI-compatible client for DeepSeek chat/tool calls."""
+"""OpenAI-compatible client for DeepSeek chat/tool calls.
+
+Defaults to the Modal-hosted DeepSeek V4.1 Flash endpoint. Override the
+endpoint with ``DEEPSEEK_BASE_URL`` and supply the workspace proxy token via
+``DEEPSEEK_API_KEY``.
+"""
 
 from __future__ import annotations
 
@@ -14,6 +19,11 @@ from .base_client import BaseLLMClient
 
 logger = logging.getLogger(__name__)
 
+MODAL_DEEPSEEK_BASE_URL = (
+    "https://peteromallet--ep-deepseek-v4-1-flash-server.us-west.modal.direct/v1"
+)
+DEFAULT_REASONING_EFFORT = "high"
+
 
 class DeepSeekClient(BaseLLMClient):
     """DeepSeek client using the OpenAI-compatible API surface."""
@@ -22,7 +32,7 @@ class DeepSeekClient(BaseLLMClient):
         api_key = os.getenv("DEEPSEEK_API_KEY")
         if not api_key:
             raise ValueError("DEEPSEEK_API_KEY not found in environment")
-        base_url = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
+        base_url = os.getenv("DEEPSEEK_BASE_URL", MODAL_DEEPSEEK_BASE_URL)
         self.client = AsyncOpenAI(api_key=api_key, base_url=base_url)
 
     async def generate_chat_completion(
@@ -83,18 +93,18 @@ class DeepSeekClient(BaseLLMClient):
     ) -> None:
         """Route reasoning controls into the request params.
 
-        Base behavior targets the DeepSeek endpoint: reasoning is ON by
-        default and disabling requires an explicit {"type": "disabled"}
-        extra_body — omitting the param leaves it enabled. Subclasses pointed
-        at other gateways (e.g. OpenRouter) override this to translate the
-        same controls into that gateway's native params.
+        The Modal DeepSeek V4.1 server gates reasoning on ``reasoning_effort``
+        (``none``/``low``/``high``/``xhigh``/``max``) and ignores DeepSeek's
+        native ``extra_body.thinking`` field, so ``thinking_enabled`` is
+        translated to an explicit effort: ``none`` when disabled, otherwise
+        the configured effort or ``high``. Subclasses pointed at other
+        gateways (e.g. OpenRouter) override this to translate the same
+        controls into that gateway's native params.
         """
-        if reasoning_effort:
-            params["reasoning_effort"] = reasoning_effort
-        params["extra_body"] = (
-            {"thinking": {"type": "enabled"}} if thinking_enabled
-            else {"thinking": {"type": "disabled"}}
-        )
+        if not thinking_enabled:
+            params["reasoning_effort"] = "none"
+        else:
+            params["reasoning_effort"] = reasoning_effort or DEFAULT_REASONING_EFFORT
 
 
     def _to_openai_messages(
