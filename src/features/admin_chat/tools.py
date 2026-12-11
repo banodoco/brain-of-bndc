@@ -1039,7 +1039,7 @@ TOOLS = [
     },
     {
         "name": "send_message",
-        "description": "Send a message to a Discord channel as the bot. Can optionally reply to a specific message.",
+        "description": "Send a message to a Discord text channel or thread as the bot. Can optionally reply to a specific message. Forum channels cannot accept plain messages: for a forum channel pass title (which creates a new forum post with content as its first message) or use create_forum_post instead.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -1054,9 +1054,40 @@ TOOLS = [
                 "reply_to": {
                     "type": "string",
                     "description": "Optional: message ID to reply to"
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Optional, forum channels only: title for the new forum post. Required to post into a forum channel via send_message; max 100 characters."
                 }
             },
             "required": ["channel_id", "content"]
+        }
+    },
+    {
+        "name": "create_forum_post",
+        "description": "Create a new post (thread) in a Discord forum channel as the bot, with content as the post's first message. Use this for forum channels such as #admin or #support — plain send_message cannot post there. Returns thread_id, the starter message_id, and jump_url.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "channel_id": {
+                    "type": "string",
+                    "description": "Discord forum channel ID to create the post in"
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Post title (max 100 characters)"
+                },
+                "content": {
+                    "type": "string",
+                    "description": "First message of the forum post"
+                },
+                "tag_names": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional: names of existing forum tags to apply, matched case-insensitively against the forum's available tags"
+                }
+            },
+            "required": ["channel_id", "title", "content"]
         }
     },
     {
@@ -4951,19 +4982,138 @@ async def _refresh_cdn_urls(bot: discord.Client, content: str) -> str:
     return content
 
 
+def _is_forum_channel(channel: Any) -> bool:
+    """True only for real forum channels, not media channels.
+
+    discord.py maps GUILD_MEDIA channels to ForumChannel too, so prefer the
+    channel type when it is present (see speaker_perms.pin_allowed).
+    """
+    channel_type = getattr(channel, 'type', None)
+    if channel_type is not None:
+        return channel_type is discord.ChannelType.forum
+    return isinstance(channel, discord.ForumChannel)
+
+
+def _resolve_forum_tags(channel: Any, tag_names: Any) -> Tuple[List[Any], Optional[str]]:
+    """Resolve requested tag names against the forum's available tags."""
+    if not tag_names:
+        return [], None
+    if isinstance(tag_names, str):
+        tag_names = [tag_names]
+    available = list(getattr(channel, 'available_tags', None) or [])
+    by_name = {str(tag.name).lower(): tag for tag in available}
+    resolved = []
+    for name in tag_names:
+        tag = by_name.get(str(name).strip().lower())
+        if tag is None:
+            names = ", ".join(str(t.name) for t in available) or "(none)"
+            return [], f"Unknown forum tag {name!r}. Available tags: {names}"
+        resolved.append(tag)
+    return resolved, None
+
+
+async def _create_forum_post_in_channel(
+    bot: discord.Client,
+    channel: Any,
+    title: str,
+    content: str,
+    tag_names: Any = None,
+) -> Dict[str, Any]:
+    """Create a forum post in an already-resolved forum channel."""
+    title = str(title or '').strip()
+    if not title:
+        return {"success": False, "error": "title is required to create a forum post"}
+    # Discord caps forum post titles at 100 characters.
+    if len(title) > 100:
+        return {"success": False, "error": f"title is {len(title)} characters; forum post titles are limited to 100"}
+
+    applied_tags, tag_error = _resolve_forum_tags(channel, tag_names)
+    if tag_error:
+        return {"success": False, "error": tag_error}
+
+    content = await _refresh_cdn_urls(bot, content)
+    kwargs: Dict[str, Any] = {"name": title, "content": content}
+    if applied_tags:
+        kwargs["applied_tags"] = applied_tags
+    result = await channel.create_thread(**kwargs)
+
+    # ForumChannel.create_thread returns a ThreadWithMessage (.thread/.message);
+    # older call sites in this bot also tolerate a bare thread.
+    thread = getattr(result, 'thread', None) or result
+    starter = getattr(result, 'message', None)
+    thread_id = getattr(thread, 'id', None)
+    jump_url = getattr(starter, 'jump_url', None) or getattr(thread, 'jump_url', None)
+    out: Dict[str, Any] = {"success": True, "channel_id": str(channel.id), "title": title}
+    if thread_id is not None:
+        out["thread_id"] = str(thread_id)
+    if starter is not None and getattr(starter, 'id', None) is not None:
+        out["message_id"] = str(starter.id)
+    if jump_url:
+        out["jump_url"] = jump_url
+    return out
+
+
+async def _resolve_channel(bot: discord.Client, channel_id: Any):
+    channel = bot.get_channel(int(channel_id))
+    if not channel:
+        channel = await bot.fetch_channel(int(channel_id))
+    return channel
+
+
+async def execute_create_forum_post(bot: discord.Client, params: Dict[str, Any]) -> Dict[str, Any]:
+    """Create a forum post (thread) in a forum channel, with content as its first message."""
+    channel_id = params.get('channel_id', '')
+    title = params.get('title', '')
+    content = params.get('content', '')
+
+    if not channel_id or not str(title or '').strip() or not content:
+        return {"success": False, "error": "channel_id, title, and content are required"}
+
+    try:
+        channel = await _resolve_channel(bot, channel_id)
+        if not _is_forum_channel(channel):
+            kind = getattr(channel, 'type', type(channel).__name__)
+            return {
+                "success": False,
+                "error": (
+                    f"Channel {channel_id} is not a forum channel (type: {kind}); "
+                    "use send_message for text channels and threads"
+                ),
+            }
+        return await _create_forum_post_in_channel(bot, channel, title, content, params.get('tag_names'))
+    except Exception as e:
+        logger.error(f"[AdminChat] Error in create_forum_post: {e}", exc_info=True)
+        return {"success": False, "error": str(e)}
+
+
 async def execute_send_message(bot: discord.Client, params: Dict[str, Any]) -> Dict[str, Any]:
-    """Send a message to a channel, optionally as a reply. Auto-refreshes Discord CDN URLs."""
+    """Send a message to a channel, optionally as a reply. Auto-refreshes Discord CDN URLs.
+
+    Forum channels cannot accept plain messages, so a forum target is routed
+    to forum-post creation: it requires title, or fails pointing at
+    create_forum_post instead of surfacing Discord's raw error.
+    """
     channel_id = params.get('channel_id', '')
     content = params.get('content', '')
     reply_to = params.get('reply_to')
+    title = params.get('title')
 
     if not channel_id or not content:
         return {"success": False, "error": "channel_id and content are required"}
 
     try:
-        channel = bot.get_channel(int(channel_id))
-        if not channel:
-            channel = await bot.fetch_channel(int(channel_id))
+        channel = await _resolve_channel(bot, channel_id)
+
+        if _is_forum_channel(channel):
+            if reply_to or not str(title or '').strip():
+                return {
+                    "success": False,
+                    "error": (
+                        f"Channel {channel_id} is a forum channel and cannot accept plain messages; "
+                        "use create_forum_post (or send_message with title) to create a forum post"
+                    ),
+                }
+            return await _create_forum_post_in_channel(bot, channel, title, content, params.get('tag_names'))
 
         # Auto-refresh any Discord CDN URLs before sending
         content = await _refresh_cdn_urls(bot, content)
@@ -6154,6 +6304,8 @@ async def execute_tool(
         return await execute_search_logs(trusted_tool_input)
     elif tool_name == "send_message":
         return await execute_send_message(bot, trusted_tool_input)
+    elif tool_name == "create_forum_post":
+        return await execute_create_forum_post(bot, trusted_tool_input)
     elif tool_name == "edit_message":
         return await execute_edit_message(bot, trusted_tool_input)
     elif tool_name == "delete_message":

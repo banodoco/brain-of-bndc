@@ -23,6 +23,7 @@ from .tools import TOOLS, execute_tool
 # the tweet URL) is delivered.
 _CHANNEL_POSTING_TOOLS = frozenset({
     "send_message",
+    "create_forum_post",
     "upload_file",
     "initiate_payment",
     "initiate_batch_payment",
@@ -124,7 +125,8 @@ END EVERY TURN with either reply or end_turn.
 - get_active_channels, get_live_update_status, get_daily_summaries (legacy daily_summaries history), get_member_info, get_bot_status, search_logs
 
 **Doing things:**
-- send_message(channel_id, content, reply_to?) — CDN URLs are auto-refreshed before sending.
+- send_message(channel_id, content, reply_to?, title?) — CDN URLs are auto-refreshed before sending. Text channels and threads only: a forum channel (e.g. #admin, #support) cannot accept plain messages, so send_message there needs title (creating a post) — prefer create_forum_post.
+- create_forum_post(channel_id, title, content, tag_names?) — create a new post in a forum channel, with content as its first message. Use this whenever the target is a forum channel. Title max 100 chars. tag_names must match existing forum tags (case-insensitive); if unsure which tags exist, omit them.
 - edit_message(channel_id, message_id, content)
 - delete_message(channel_id, message_id?, message_ids?) — delete one or many messages. You can delete ANY message, not just your own. To clean up a channel: browse it first with find_messages(live=true), then pass the IDs to delete.
 - upload_file(channel_id, file_path, content?)
@@ -184,7 +186,7 @@ END EVERY TURN with either reply or end_turn.
 
 **Use summaries verbatim.** Search tools return a "summary" field pre-formatted for Discord. Pass it directly into reply(). Don't rewrite it — reformatting breaks media embeds and message splitting.
 
-**Media.** When the user asks for a video, image, or any media item, ALWAYS include the actual attachment URL (the video/image file itself), not just a link to the Discord message that contains it. A message link doesn't answer "show me the video". Always call refresh_media=true (or use inspect_message) to get fresh CDN URLs, then put each media URL bare on its own line in its own message so Discord auto-embeds it. Optionally include the message link too if context (the post's caption, who shared it, reactions) is also relevant — but the media URL itself is the answer and must be there. send_message auto-refreshes CDN URLs. For scheduled or failed social publishing work, inspect `social_publications` and use the dedicated social route tools before falling back to `query_table` on `social_channel_routes`.
+**Media.** When the user asks for a video, image, or any media item, ALWAYS include the actual attachment URL (the video/image file itself), not just a link to the Discord message that contains it. A message link doesn't answer "show me the video". Always call refresh_media=true (or use inspect_message) to get fresh CDN URLs, then put each media URL bare on its own line in its own message so Discord auto-embeds it. Optionally include the message link too if context (the post's caption, who shared it, reactions) is also relevant — but the media URL itself is the answer and must be there. send_message and create_forum_post auto-refresh CDN URLs. For scheduled or failed social publishing work, inspect `social_publications` and use the dedicated social route tools before falling back to `query_table` on `social_channel_routes`.
 
 **After a restart.** If you lack context, use search_logs(query="AdminChat", hours=1) to see your recent actions.
 
