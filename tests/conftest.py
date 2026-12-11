@@ -114,6 +114,14 @@ def anyio_backend():
     return "asyncio"
 
 
+@pytest.fixture(autouse=True)
+def _live_update_social_enabled(monkeypatch):
+    # Production defaults to social post generation OFF
+    # (LIVE_UPDATE_SOCIAL_ENABLED unset). Existing tests exercise the
+    # enabled pipeline, so turn it on unless a test overrides it.
+    monkeypatch.setenv("LIVE_UPDATE_SOCIAL_ENABLED", "true")
+
+
 @pytest.fixture
 def clear_payment_policy_env(monkeypatch):
     for key in (

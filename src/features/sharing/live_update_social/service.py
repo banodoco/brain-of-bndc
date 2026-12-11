@@ -41,6 +41,20 @@ DM_REVIEW_HOW_TO = (
     '**"skip"** to discard · **"list drafts"** to see all pending.'
 )
 
+# Automatic live-update -> social-post generation is OFF by default.
+# Set LIVE_UPDATE_SOCIAL_ENABLED=true (or 1/yes/on) to re-enable the
+# agent invocation and the draft/proposal/needs-review admin DMs.
+# Manual/admin-chat-initiated social tools are not gated by this switch.
+SOCIAL_GENERATION_ENV = "LIVE_UPDATE_SOCIAL_ENABLED"
+_SOCIAL_GENERATION_TRUTHY = frozenset({"1", "true", "yes", "on"})
+
+
+def live_update_social_enabled() -> bool:
+    """Return True only when social post generation was explicitly enabled."""
+    return os.getenv(SOCIAL_GENERATION_ENV, "").strip().lower() in (
+        _SOCIAL_GENERATION_TRUTHY
+    )
+
 
 class LiveUpdateSocialService:
     """Best-effort social review trigger owned by SharingCog.
@@ -82,6 +96,19 @@ class LiveUpdateSocialService:
         Returns the run_id of the created (or re-used) run, or an empty
         string if the payload was rejected.
         """
+        # ── master switch ─────────────────────────────────────────────
+        # Generation (agent run + admin DMs) is off unless explicitly
+        # enabled via LIVE_UPDATE_SOCIAL_ENABLED. Checked before any
+        # DB upsert so disabled handoffs leave no run rows behind.
+        if not live_update_social_enabled():
+            self._log.info(
+                "LiveUpdateSocialService: social post generation disabled "
+                "(%s not set to true) — skipping handoff for topic %s",
+                SOCIAL_GENERATION_ENV,
+                payload.topic_id,
+            )
+            return ""
+
         # ── eligibility gate ──────────────────────────────────────────
         if not payload.is_eligible():
             self._log.debug(

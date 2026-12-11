@@ -396,6 +396,53 @@ class TestServiceTrigger:
         # live_update_social_runs has 2 (t1/twitter reused, t2/twitter new, t3 skipped)
         assert len(fake.tables["live_update_social_runs"]) == 2
 
+    def test_disabled_by_default_creates_no_run_and_skips_agent(self, monkeypatch):
+        """LIVE_UPDATE_SOCIAL_ENABLED unset → no run row, no agent turn."""
+        monkeypatch.delenv("LIVE_UPDATE_SOCIAL_ENABLED", raising=False)
+        fake = FakeSupabase({"live_update_social_runs": [], "social_publications": []})
+        service, db = self._make_service(fake)
+
+        invoked = []
+
+        async def _spy(payload):
+            invoked.append(payload)
+            return "draft"
+
+        service._invoke_agent = _spy
+        payload = _make_payload(status="sent", action="post")
+        run_id = asyncio.run(service.handle_live_update_publish_results(payload))
+
+        assert run_id == ""
+        assert invoked == []
+        assert len(fake.tables["live_update_social_runs"]) == 0
+
+    def test_explicitly_disabled_creates_no_run(self, monkeypatch):
+        """LIVE_UPDATE_SOCIAL_ENABLED=false → generation stays off."""
+        monkeypatch.setenv("LIVE_UPDATE_SOCIAL_ENABLED", "false")
+        fake = FakeSupabase({"live_update_social_runs": [], "social_publications": []})
+        service, db = self._make_service(fake)
+
+        payload = _make_payload(status="sent", action="post")
+        run_id = asyncio.run(service.handle_live_update_publish_results(payload))
+
+        assert run_id == ""
+        assert len(fake.tables["live_update_social_runs"]) == 0
+
+    def test_enabled_helper_values(self, monkeypatch):
+        """Only truthy LIVE_UPDATE_SOCIAL_ENABLED values enable generation."""
+        from src.features.sharing.live_update_social.service import (
+            live_update_social_enabled,
+        )
+
+        for value in ("true", "TRUE", "1", "yes", "on", " true "):
+            monkeypatch.setenv("LIVE_UPDATE_SOCIAL_ENABLED", value)
+            assert live_update_social_enabled() is True, value
+        for value in ("", "false", "0", "no", "off", "anything"):
+            monkeypatch.setenv("LIVE_UPDATE_SOCIAL_ENABLED", value)
+            assert live_update_social_enabled() is False, value
+        monkeypatch.delenv("LIVE_UPDATE_SOCIAL_ENABLED", raising=False)
+        assert live_update_social_enabled() is False
+
 
 # ═══════════════════════════════════════════════════════════════════════
 # (g) draft_social_post tool sets terminal='draft' with draft_text + media
