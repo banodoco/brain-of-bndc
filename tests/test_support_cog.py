@@ -872,6 +872,47 @@ class TestTurnPersistence:
         await cog.on_message(msg)  # must not raise
         assert thread.sent == ["ok"]
 
+    async def test_empty_reply_retries_once_and_sends_retry_answer(self, monkeypatch):
+        """An empty first response (replies=None, no actions) must not end
+        the turn silently: retry once and send the retry's answer."""
+        cog = make_cog(monkeypatch)
+        table = self._table()
+        monkeypatch.setattr(cog.db_handler, "supabase", SimpleNamespace(table=lambda name: table))
+        first_actions = [{"tool": "find_messages", "input": {}, "result": {"success": True}}]
+        cog.agent.chat = AsyncMock(side_effect=[
+            AdminChatResult(replies=None, actions=first_actions),
+            AdminChatResult(replies=["second try answer"], actions=[]),
+        ])
+        msg, thread = make_message()
+
+        await cog.on_message(msg)
+
+        assert cog.agent.chat.await_count == 2
+        assert thread.sent == ["second try answer"]
+        row = table.insert.call_args.args[0]
+        assert row["replies"] == ["second try answer"]
+        assert row["tool_calls"] == first_actions
+        assert row["error"] is None
+
+    async def test_empty_reply_twice_posts_fallback_and_persists_error(self, monkeypatch):
+        """Two empty responses in a row post the visible fallback and
+        persist error='empty_response...' instead of silence."""
+        cog = make_cog(monkeypatch)
+        table = self._table()
+        monkeypatch.setattr(cog.db_handler, "supabase", SimpleNamespace(table=lambda name: table))
+        monkeypatch.setenv("ADMIN_USER_ID", "42")
+        cog.agent.chat = AsyncMock(return_value=AdminChatResult(replies=None, actions=[]))
+        msg, thread = make_message()
+
+        await cog.on_message(msg)
+
+        assert cog.agent.chat.await_count == 2
+        assert len(thread.sent) == 1
+        assert "<@42>" in thread.sent[0]
+        row = table.insert.call_args.args[0]
+        assert row["replies"] is None
+        assert "empty_response" in row["error"]
+
     async def test_long_txt_user_message_survives_persist_and_hydrate(self, monkeypatch):
         """A >4k unpacked .txt turn persists whole and hydrates back whole.
 

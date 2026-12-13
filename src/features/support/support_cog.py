@@ -670,7 +670,41 @@ class SupportCog(commands.Cog):
                 requester_id=requester_id,
             )
             chunks = [chunk for reply in (result.replies or [])
-                      for chunk in split_message(reply)]
+                      for chunk in split_message(reply) if chunk.strip()]
+            if not chunks:
+                # Empty model response (no text, no reply tool): the agent
+                # loop ends such turns silently, so retry once before giving
+                # up. Support turns have no channel-posting tool that could
+                # have delivered a visible message instead, so empty replies
+                # here always mean the member saw nothing.
+                logger.warning(
+                    "[Support] Empty reply for thread %s — retrying once",
+                    thread.id,
+                )
+                first_actions = list(getattr(result, "actions", None) or [])
+                result = await agent.chat(
+                    user_id=thread.id,
+                    user_message=user_message,
+                    channel_context=self._build_context(thread),
+                    channel=thread,
+                    requester_id=requester_id,
+                )
+                try:
+                    result.actions = first_actions + list(
+                        getattr(result, "actions", None) or [])
+                except Exception:
+                    pass
+                chunks = [chunk for reply in (result.replies or [])
+                          for chunk in split_message(reply) if chunk.strip()]
+            if not chunks:
+                error_text = "empty_response: agent returned no reply after retry"
+                logger.error(
+                    "[Support] Empty reply for thread %s after retry — "
+                    "posting fallback",
+                    thread.id,
+                )
+                await self._send_fallback(thread)
+                return
             should_attach = chunks and thread.id not in self._buttons_shown
             if should_attach:
                 # True once per thread ever, across restarts. Check both
