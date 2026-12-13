@@ -94,7 +94,14 @@ in this thread. Then tell the member the file is attached, how to open it \
 in ComfyUI, and walk through what you changed and why, node by node.
 - File exchange: members send workflows by attaching a .json file to their \
 post; if they want more changes later, they can attach the file again in a \
-new message and you start a fresh staging round. When you want to share a \
+new message and you start a fresh staging round. Members can also attach \
+.txt or .md files (e.g. a README or long post copy-pasted into a file) — \
+those are read as text and injected into your context delimited as \
+"--- Attachment: <filename> ---", so read and use their contents directly. \
+Never tell a member that .txt/.md attachments bounce or that they must \
+paste the text into the message body instead; do not try to load a text \
+attachment with comfy_workflow (that tool is for workflow .json only). \
+When you want to share a \
 finished workflow, reference file, or any other downloadable artifact, use \
 send_file_to_thread to attach it directly — tell the member the filename \
 and what it contains.
@@ -116,17 +123,132 @@ or whenever you are stuck.
 GUIDANCE_VERSION = hashlib.sha256(SUPPORT_GUIDANCE.encode("utf-8")).hexdigest()[:12]
 
 
-def _content_with_attachments(msg: Any) -> str:
-    """Return message content with attachment URLs injected for the LLM.
+# --- Text (.txt/.md) attachment reading -------------------------------------
+# .json attachments stay URL-only: the comfy_workflow tool fetches them from
+# the allowlisted CDN hosts. .txt/.md attachments have no such tool, so the
+# cog itself downloads, decodes, and injects their contents (capped) below.
+TEXT_ATTACHMENT_EXTENSIONS = frozenset({".txt", ".md", ".markdown"})
+TEXT_ATTACHMENT_CONTENT_TYPES = frozenset({
+    "text/plain", "text/markdown", "text/x-markdown",
+})
+# Per-file injected-text cap: comfortably above a typical README (~13KB)
+# while leaving room inside the agent's 80KB conversation cap.
+MAX_TEXT_ATTACHMENT_CHARS = 20_000
+MAX_TOTAL_TEXT_ATTACHMENT_CHARS = 40_000
+# Bounded download: enough bytes for MAX_TEXT_ATTACHMENT_CHARS even in
+# 4-byte UTF-8, without pulling a multi-MB attachment into memory.
+MAX_TEXT_ATTACHMENT_FETCH_BYTES = 256 * 1024
 
-    If the message has attachments, append an "Attachments:" block listing
-    each "- filename: url". When the textual content is empty but
-    attachments are present, synthesize a default prompt so the model still
-    has instruction context.
+
+def _attachment_filename(att: Any) -> str:
+    return getattr(att, "filename", None) or getattr(att, "name", None) or "file"
+
+
+def _is_text_attachment(att: Any) -> bool:
+    """True for .txt/.md attachments (by extension and/or content type).
+
+    A .json extension always wins as non-text so workflow attachments keep
+    going through comfy_workflow untouched.
     """
+    ext = os.path.splitext(_attachment_filename(att).lower())[1]
+    if ext in TEXT_ATTACHMENT_EXTENSIONS:
+        return True
+    if ext == ".json":
+        return False
+    content_type = (getattr(att, "content_type", None) or "")
+    content_type = content_type.split(";")[0].strip().lower()
+    return content_type in TEXT_ATTACHMENT_CONTENT_TYPES
+
+
+def _decode_text_attachment(payload: Any) -> str:
+    """Decode attachment bytes as text; never raise on non-UTF-8 input."""
+    if isinstance(payload, str):
+        return payload
+    try:
+        return bytes(payload).decode("utf-8-sig")
+    except (UnicodeDecodeError, TypeError, ValueError):
+        return bytes(payload).decode("latin-1", errors="replace")
+
+
+async def _download_text_attachment_bytes(att: Any) -> Optional[bytes]:
+    """Fetch a text attachment's bytes, bounded and host-allowlisted.
+
+    Uses the same rules as comfy_tools._fetch_workflow_json (https only,
+    ALLOWED_WORKFLOW_HOSTS, no redirects) against the attachment's own
+    Discord CDN URL. Falls back to discord.py's Attachment.read() only
+    when the attachment carries no URL. Returns None on any failure.
+    """
+    import inspect
+
+    url = getattr(att, "url", None) or getattr(att, "proxy_url", None)
+    if isinstance(url, str) and url:
+        from urllib.parse import urlparse
+
+        from src.features.support.comfy_tools import ALLOWED_WORKFLOW_HOSTS
+
+        parsed = urlparse(url)
+        if parsed.scheme != "https" or parsed.hostname not in ALLOWED_WORKFLOW_HOSTS:
+            logger.warning(
+                "[Support] Refusing to fetch text attachment %s from "
+                "non-allowlisted URL host %r",
+                _attachment_filename(att), parsed.hostname,
+            )
+            return None
+        try:
+            import aiohttp
+
+            from src.features.support.comfy_tools import URL_FETCH_TIMEOUT_SECONDS
+
+            timeout = aiohttp.ClientTimeout(total=URL_FETCH_TIMEOUT_SECONDS)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(url, allow_redirects=False) as response:
+                    if response.status != 200:
+                        logger.warning(
+                            "[Support] Text attachment %s fetch returned HTTP %s",
+                            _attachment_filename(att), response.status,
+                        )
+                        return None
+                    return await response.content.read(
+                        MAX_TEXT_ATTACHMENT_FETCH_BYTES + 1
+                    )
+        except Exception:
+            logger.warning(
+                "[Support] Failed to fetch text attachment %s",
+                _attachment_filename(att), exc_info=True,
+            )
+            return None
+    read = getattr(att, "read", None)
+    if callable(read):
+        try:
+            payload = read()
+            if inspect.isawaitable(payload):
+                payload = await payload
+            if isinstance(payload, (bytes, bytearray)):
+                return bytes(payload[: MAX_TEXT_ATTACHMENT_FETCH_BYTES + 1])
+            if isinstance(payload, str):
+                return payload.encode("utf-8")
+        except Exception:
+            logger.warning(
+                "[Support] Failed to read text attachment %s",
+                _attachment_filename(att), exc_info=True,
+            )
+    return None
+
+
+def _format_content_with_attachments(
+    msg: Any,
+    text_contents: Optional[Dict[int, str]] = None,
+    failed_text_indexes: Optional[set] = None,
+) -> str:
+    """Message content + attachment URL list + injected text blocks.
+
+    `text_contents` maps attachment index -> decoded text (untruncated);
+    per-file and total caps are applied here with an explicit marker.
+    """
+    text_contents = text_contents or {}
+    failed_text_indexes = failed_text_indexes or set()
     raw = (getattr(msg, "content", None) or "").strip()
     attachments = getattr(msg, "attachments", None) or []
-    # discord.Attachment list may be truthy even when empty; ensure list
     try:
         attachments = list(attachments)
     except Exception:
@@ -134,15 +256,84 @@ def _content_with_attachments(msg: Any) -> str:
     if not attachments:
         return raw
     lines = []
-    for att in attachments:
-        filename = getattr(att, "filename", None) or getattr(att, "name", None) or "file"
+    for idx, att in enumerate(attachments):
+        filename = _attachment_filename(att)
         url = getattr(att, "url", None) or str(att)
-        lines.append(f"- {filename}: {url}")
+        suffix = ""
+        if idx in failed_text_indexes:
+            suffix = " (text could not be fetched)"
+        lines.append(f"- {filename}: {url}{suffix}")
     block = "Attachments:\n" + "\n".join(lines)
+    text_blocks: List[str] = []
+    remaining = MAX_TOTAL_TEXT_ATTACHMENT_CHARS
+    for idx, att in enumerate(attachments):
+        if idx not in text_contents:
+            continue
+        filename = _attachment_filename(att)
+        text = text_contents[idx]
+        keep = max(0, min(MAX_TEXT_ATTACHMENT_CHARS, remaining))
+        truncated = len(text) > keep
+        if truncated:
+            logger.info(
+                "[Support] Truncating text attachment %s to %d chars (of %d)",
+                filename, keep, len(text),
+            )
+        shown = text[:keep]
+        remaining -= len(shown)
+        marker = (
+            f"\n[... truncated: showing first {keep} of {len(text)} characters ...]"
+            if truncated else ""
+        )
+        text_blocks.append(
+            f"--- Attachment: {filename} ---\n{shown}{marker}\n"
+            f"--- end Attachment: {filename} ---"
+        )
+    if text_blocks:
+        block = block + "\n\n" + "\n\n".join(text_blocks)
     if raw:
         return f"{raw}\n\n{block}"
-    first_filename = getattr(attachments[0], "filename", None) or getattr(attachments[0], "name", None) or "file"
-    return f"[Attached workflow: {first_filename}] Please help with this workflow.\n\n{block}"
+    first_filename = _attachment_filename(attachments[0])
+    if _is_text_attachment(attachments[0]):
+        prompt = (
+            f"[Attached file: {first_filename}] Please read the attached "
+            "file content below and help with it."
+        )
+    else:
+        prompt = f"[Attached workflow: {first_filename}] Please help with this workflow."
+    return f"{prompt}\n\n{block}"
+
+
+def _content_with_attachments(msg: Any) -> str:
+    """Sync content with attachment URLs (URL list only, no fetching).
+
+    Kept for the post-restart seed fallback and existing callers; live
+    turns use _content_with_attachments_async so .txt/.md contents are
+    actually unpacked. When the textual content is empty but attachments
+    are present, synthesize a default prompt so the model still has
+    instruction context.
+    """
+    return _format_content_with_attachments(msg)
+
+
+async def _content_with_attachments_async(msg: Any) -> str:
+    """Like _content_with_attachments, but downloads .txt/.md attachments
+    and injects their decoded, capped contents into the LLM context."""
+    attachments = getattr(msg, "attachments", None) or []
+    try:
+        attachments = list(attachments)
+    except Exception:
+        attachments = []
+    text_contents: Dict[int, str] = {}
+    failed: set = set()
+    for idx, att in enumerate(attachments):
+        if not _is_text_attachment(att):
+            continue
+        payload = await _download_text_attachment_bytes(att)
+        if payload is None:
+            failed.add(idx)
+            continue
+        text_contents[idx] = _decode_text_attachment(payload)
+    return _format_content_with_attachments(msg, text_contents, failed)
 
 
 def build_seed_history(messages: List[Any]) -> List[Dict[str, str]]:
@@ -157,6 +348,25 @@ def build_seed_history(messages: List[Any]) -> List[Dict[str, str]]:
     history: List[Dict[str, str]] = []
     for msg in messages:
         content = _content_with_attachments(msg).strip()
+        if not content:
+            continue
+        if getattr(getattr(msg, 'author', None), 'bot', False):
+            role = "assistant"
+        else:
+            role = "user"
+        if role == "assistant" and history and history[-1]["role"] == "assistant":
+            history[-1]["content"] += "\n\n" + content
+        else:
+            history.append({"role": role, "content": content})
+    return history
+
+
+async def build_seed_history_async(messages: List[Any]) -> List[Dict[str, str]]:
+    """Async twin of build_seed_history: .txt/.md attachment contents are
+    fetched and included, so a restart-seeded turn still sees them."""
+    history: List[Dict[str, str]] = []
+    for msg in messages:
+        content = (await _content_with_attachments_async(msg)).strip()
         if not content:
             continue
         if getattr(getattr(msg, 'author', None), 'bot', False):
@@ -356,7 +566,7 @@ class SupportCog(commands.Cog):
         async for msg in thread.history(limit=HISTORY_SEED_LIMIT, oldest_first=False):
             ordered.append(msg)
         ordered.reverse()
-        seeded = build_seed_history(ordered)
+        seeded = await build_seed_history_async(ordered)
         agent.get_conversation(thread.id).extend(seeded)
         try:
             agent._trim_conversation(thread.id)
@@ -393,7 +603,7 @@ class SupportCog(commands.Cog):
         starter = await self._get_starter_message(thread)
         if starter is None:
             return thread.name, None
-        content = _content_with_attachments(starter).strip()
+        content = (await _content_with_attachments_async(starter)).strip()
         requester_id = getattr(getattr(starter, 'author', None), 'id', None)
         return (content or thread.name), requester_id
     async def _send_fallback(self, thread: discord.Thread):
@@ -520,7 +730,11 @@ class SupportCog(commands.Cog):
                 "guild_id": getattr(getattr(thread, "guild", None), "id", None) or 0,
                 "member_id": requester_id,
                 "trigger": trigger,
-                "user_message": user_message[:4000],
+                # Full text, no cut: user_message carries unpacked .txt/.md
+                # attachment contents (capped at 40k in _format_*), and the
+                # DB hydrate replays this column verbatim after a restart.
+                # Truncating here would lose most of an attached README.
+                "user_message": user_message,
                 "replies": (result.replies if result else None),
                 "tool_calls": (result.actions if result else None),
                 "model": route("support").model,
@@ -590,7 +804,7 @@ class SupportCog(commands.Cog):
             return
         self._processing_threads.add(channel.id)
         try:
-            await self._run_turn_guarded(channel, _content_with_attachments(message),
+            await self._run_turn_guarded(channel, await _content_with_attachments_async(message),
                                          requester_id=message.author.id,
                                          trigger="follow_up", trigger_msg=message)
             # Drain any follow-ups that arrived while the turn was in-flight.
@@ -602,7 +816,7 @@ class SupportCog(commands.Cog):
                 # pending.channel is the same thread; use it as the channel
                 # for context/guild/thread identity, and pending's content/author.
                 p_channel = getattr(pending, 'channel', channel)
-                p_content = _content_with_attachments(pending)
+                p_content = await _content_with_attachments_async(pending)
                 p_author_id = getattr(getattr(pending, 'author', None), 'id', None)
                 await self._run_turn_guarded(p_channel, p_content,
                                              requester_id=p_author_id,
@@ -808,7 +1022,7 @@ class SupportCog(commands.Cog):
                 try:
                     async for m in thread.history(limit=HISTORY_SEED_LIMIT, oldest_first=False):
                         if not getattr(getattr(m, 'author', None), 'bot', False):
-                            msg_text = _content_with_attachments(m).strip()
+                            msg_text = (await _content_with_attachments_async(m)).strip()
                             if msg_text:
                                 user_message = msg_text
                                 requester_id = getattr(getattr(m, 'author', None), 'id', None)

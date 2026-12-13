@@ -872,6 +872,59 @@ class TestTurnPersistence:
         await cog.on_message(msg)  # must not raise
         assert thread.sent == ["ok"]
 
+    async def test_long_txt_user_message_survives_persist_and_hydrate(self, monkeypatch):
+        """A >4k unpacked .txt turn persists whole and hydrates back whole.
+
+        Regression: _persist_turn truncated user_message to 4000 chars, so
+        after a restart the DB hydrate lost most of an attached README.
+        """
+        cog = make_cog(monkeypatch)
+        body = ("x" * 13_000) + "TAIL-MARKER"
+        user_message = (
+            "read this\n\nAttachments:\n"
+            "- message.txt: https://cdn.discordapp.com/attachments/1/2/message.txt\n\n"
+            f"--- Attachment: message.txt ---\n{body}\n"
+            "--- end Attachment: message.txt ---"
+        )
+        assert len(user_message) > 4000
+
+        holder = {}
+
+        class FakeTurnsTable:
+            def insert(self, row):
+                holder.update(row)
+                return SimpleNamespace(execute=lambda: None)
+
+            def select(self, *args):
+                return self
+
+            def eq(self, *args):
+                return self
+
+            def order(self, *args):
+                return self
+
+            def execute(self):
+                return SimpleNamespace(data=[holder] if holder else [])
+
+        table = FakeTurnsTable()
+        monkeypatch.setattr(
+            cog.db_handler, "supabase",
+            SimpleNamespace(table=lambda name: table))
+
+        thread = FakeSupportThread(tid=456)
+        await cog._persist_turn(
+            thread=thread, trigger="follow_up", user_message=user_message,
+            requester_id=42, result=None, error=None, duration_ms=1)
+        assert holder["user_message"] == user_message
+        assert "TAIL-MARKER" in holder["user_message"]
+
+        conversation = []
+        cog.agent.get_conversation = lambda tid: conversation
+        cog.agent._trim_conversation = lambda tid: None
+        assert await cog._seed_conversation_if_needed(thread) is True
+        assert conversation[0] == {"role": "user", "content": user_message}
+
     async def test_new_post_trigger_tagged(self, monkeypatch):
         cog = make_cog(monkeypatch)
         table = self._table()
