@@ -138,6 +138,12 @@ MAX_TOTAL_TEXT_ATTACHMENT_CHARS = 40_000
 # Bounded download: enough bytes for MAX_TEXT_ATTACHMENT_CHARS even in
 # 4-byte UTF-8, without pulling a multi-MB attachment into memory.
 MAX_TEXT_ATTACHMENT_FETCH_BYTES = 256 * 1024
+# Persisted-turn cap for support_agent_turns.user_message. A legitimate
+# turn is at most ~44k chars (Discord content + 40k of unpacked .txt/.md),
+# so 80k (matching the agent conversation cap) never cuts real content
+# while still bounding a pathological caller. Do not lower this to audit
+# size: the DB hydrate replays this column verbatim after a restart.
+MAX_PERSISTED_USER_MESSAGE_CHARS = 80_000
 
 
 def _attachment_filename(att: Any) -> str:
@@ -730,11 +736,11 @@ class SupportCog(commands.Cog):
                 "guild_id": getattr(getattr(thread, "guild", None), "id", None) or 0,
                 "member_id": requester_id,
                 "trigger": trigger,
-                # Full text, no cut: user_message carries unpacked .txt/.md
-                # attachment contents (capped at 40k in _format_*), and the
-                # DB hydrate replays this column verbatim after a restart.
-                # Truncating here would lose most of an attached README.
-                "user_message": user_message,
+                # Capped at 80k (see MAX_PERSISTED_USER_MESSAGE_CHARS):
+                # high enough that unpacked .txt/.md contents (<=40k) always
+                # survive, because the DB hydrate replays this column
+                # verbatim after a restart.
+                "user_message": user_message[:MAX_PERSISTED_USER_MESSAGE_CHARS],
                 "replies": (result.replies if result else None),
                 "tool_calls": (result.actions if result else None),
                 "model": route("support").model,

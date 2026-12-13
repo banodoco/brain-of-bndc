@@ -925,6 +925,27 @@ class TestTurnPersistence:
         assert await cog._seed_conversation_if_needed(thread) is True
         assert conversation[0] == {"role": "user", "content": user_message}
 
+    async def test_persist_turn_caps_pathological_user_message(self, monkeypatch):
+        """The 80k persist cap bounds abuse without cutting legit turns."""
+        cog = make_cog(monkeypatch)
+        holder = {}
+        table = MagicMock()
+        table.insert.return_value.execute.return_value = None
+        def _insert(row):
+            holder.update(row)
+            return table.insert.return_value
+        table.insert.side_effect = _insert
+        monkeypatch.setattr(
+            cog.db_handler, "supabase",
+            SimpleNamespace(table=lambda name: table))
+
+        await cog._persist_turn(
+            thread=FakeSupportThread(tid=456), trigger="follow_up",
+            user_message="y" * 90_000, requester_id=42, result=None,
+            error=None, duration_ms=1)
+
+        assert len(holder["user_message"]) == 80_000
+
     async def test_new_post_trigger_tagged(self, monkeypatch):
         cog = make_cog(monkeypatch)
         table = self._table()
