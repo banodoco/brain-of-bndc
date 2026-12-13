@@ -54,10 +54,12 @@ def test_topics_to_legacy_daily_summary_items_matches_legacy_keys():
                     "subTopicMediaMessageIds": ["444"],
                     "message_id": "333",
                     "channel_id": None,
+                    "_source_ids": ["333"],
                 }
             ],
             "message_id": "111",
             "channel_id": None,
+            "_source_ids": ["111"],
         }
     ]
     assert "posted_message_ids" not in items[0]
@@ -656,6 +658,63 @@ def test_daily_digest_run_uses_curated_items_end_to_end():
     assert all(sub["included_in_main"] is True for sub in item["subTopics"])
     assert "[[1]](https://discord.com/channels/1/12/222)" in item["mainText"]
     json.dumps(item)  # legacy row must be JSON-serializable
+
+
+def test_daily_digest_run_fallback_citations_render_as_links():
+    # No LLM client -> uncurated fallback reposts live topic text. The blocks
+    # carry [1] markers; each block's own source ids must convert them to
+    # jump links (per-block numbering), not leave them literal.
+    topics = [
+        {
+            "headline": "Fallback Headline",
+            "state": "posted",
+            "last_published_at": "2026-05-23T12:00:00+00:00",
+            "summary": {
+                "blocks": [
+                    {
+                        "type": "intro",
+                        "text": "Intro claim [1].",
+                        "source_message_ids": ["222"],
+                        "media_refs": [{"message_id": "222", "index": 0}],
+                    },
+                    {
+                        "type": "section",
+                        "title": "Section title",
+                        "text": "Section claim [1].",
+                        "source_message_ids": ["444"],
+                        "media_refs": [{"message_id": "444", "index": 0}],
+                    },
+                ]
+            },
+        }
+    ]
+    storage = FakeStorage(topics=topics)
+    channel = FakeChannel()
+
+    result = asyncio.run(
+        daily_digest_run(
+            FakeBot(channel),
+            storage,
+            guild_id=1,
+            channel_id=1507878962515148952,
+            environment="prod",
+            now=datetime(2026, 5, 24, tzinfo=timezone.utc),
+            llm_client=None,
+            model="deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        )
+    )
+
+    assert result["status"] == "ok"
+    posted = "\n".join(s["content"] or "" for s in channel.sends)
+    assert "[[1]](https://discord.com/channels/1/12/222)" in posted
+    assert "[[1]](https://discord.com/channels/1/34/444)" in posted
+
+    item = storage.rows[0]["full_summary"][0]
+    assert "[[1]](https://discord.com/channels/1/12/222)" in item["mainText"]
+    assert item["channel_id"] == "12"
+    assert "_source_ids" not in item
+    assert all("_source_ids" not in sub for sub in item["subTopics"])
+    json.dumps(item)
 
 
 # ---------------------------------------------------------------------------

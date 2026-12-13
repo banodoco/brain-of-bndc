@@ -164,11 +164,15 @@ def topics_to_legacy_daily_summary_items(
                     main_media_message_id = str(first_ref["message_id"])
 
         # --- Item-level message_id (first source of intro block) ---
+        # _source_ids is transient: apply_citations (step 5b) uses it to turn
+        # inline [N] markers into jump links, then _finalize_for_storage
+        # strips it. Without it the fallback path posts literal [N] markers.
         item_message_id: Optional[str] = None
+        intro_src_ids: List[str] = []
         if intro_block is not None:
-            src_ids = intro_block.get("source_message_ids") or []
-            if src_ids:
-                item_message_id = str(src_ids[0])
+            intro_src_ids = _ordered_unique(intro_block.get("source_message_ids") or [])
+            if intro_src_ids:
+                item_message_id = intro_src_ids[0]
 
         # --- Build subTopic dicts from section blocks ---
         sub_topics: List[Dict[str, Any]] = []
@@ -190,9 +194,10 @@ def topics_to_legacy_daily_summary_items(
                 if isinstance(r, dict) and r.get("message_id")
             ]
 
-            # First source_message_id as subTopic-level message_id
-            src_ids = blk.get("source_message_ids") or []
-            sub_msg_id: Optional[str] = str(src_ids[0]) if src_ids else None
+            # This block's own sources in order: [N] numbering is per block,
+            # matching the live renderer. First id is the subTopic message_id.
+            src_ids = _ordered_unique(blk.get("source_message_ids") or [])
+            sub_msg_id: Optional[str] = src_ids[0] if src_ids else None
 
             sub_topics.append(
                 {
@@ -200,6 +205,7 @@ def topics_to_legacy_daily_summary_items(
                     "subTopicMediaMessageIds": media_ids,
                     "message_id": sub_msg_id,
                     "channel_id": None,
+                    "_source_ids": src_ids,
                 }
             )
 
@@ -211,6 +217,7 @@ def topics_to_legacy_daily_summary_items(
                 "subTopics": sub_topics,
                 "message_id": item_message_id,
                 "channel_id": None,
+                "_source_ids": intro_src_ids,
                 # posted_message_ids intentionally omitted — assigned post-posting
             }
         )
@@ -229,7 +236,8 @@ DIGEST_SELECT_PROMPT = (
     "generative video and image tooling. You are given every live-update topic the bot "
     "posted in the last 24 hours, each with an `index`. Choose the AT MOST {max_stories} "
     "most meaningful developments and group related topics into stories, most-important "
-    "first. Drop the trivial; fewer than {max_stories} is good on a quiet day — never pad.\n\n"
+    "first. Drop the trivial; three strong stories beat five thin ones, and fewer is "
+    "always fine — never pad.\n\n"
     "Return ONLY valid JSON, no prose or fences:\n"
     '{{"clusters": [{{"headline": "short working title", "candidate_indexes": [0, 3]}}]}}'
 )
@@ -243,9 +251,10 @@ DIGEST_WRITE_PROMPT = (
     "key names/models/tools, no hype, no filler.\n\n"
     "Return a story as BLOCKS:\n"
     "- `title`: punchy, specific, no '#'.\n"
-    "- `blocks`: PREFER A SINGLE block (2-3 sentences total). Add a second block ONLY if a "
-    "genuinely distinct point needs its own supporting media. Never more than 2 blocks. Each:\n"
-    "    * `text`: at most 2 sentences.\n"
+    "- `blocks`: ONE block as a rule. Add a second ONLY for a genuinely distinct point "
+    "that needs its own supporting media. Each:\n"
+    "    * `text`: one tight paragraph, two sentences at most — fewer when fewer will do. "
+    "Lead with what happened and why it matters; cut setup, restatement and reaction.\n"
     "    * `source_message_ids`: the REAL source ids this block draws from (from the provided "
     "`source_message_ids`), ordered by relevance — at most 2-3.\n"
     "    * `media_message_ids`: AT MOST ONE genuinely illustrative media for this block (from "
