@@ -122,7 +122,11 @@ Card style:
 
 - Each card answers one question: what changed, what someone made, what the
   community learned, why this is useful now, or what is worth watching next.
-- Keep card bodies concise. Prefer one tight paragraph over an essay.
+- Write for someone who wasn't there: the fewest sentences that still make the
+  point. One tight paragraph per card; add a sentence only for a new fact,
+  never for setup, restatement or reaction.
+- Usually two cards. Add a card only when it carries a distinct point of its
+  own; fold a thin one into its neighbour or drop it.
 - Use inline `[N]` citations (single brackets only — `[1]`, `[2]`, never
   `[[1]]`) next to factual claims. Each marker must map to that card's
   source_message_ids. Restart numbering at `[1]` for EVERY card; `[N]` maps
@@ -161,15 +165,15 @@ Card style:
 Templates:
 
 - creation_release: card 1 says what was released or made; card 2 says what
-  the generation/media shows; card 3 says why the community cares or what
-  happens next.
-- technical_finding: card 1 states the problem or discovery; card 2 gives
-  evidence or comparison; card 3 gives a workaround, implication, or next step.
-- tool_workflow_update: card 1 says what changed; card 2 says how someone
-  tested it; card 3 gives caveats, proof, or next step.
-- community_debate: card 1 states the concrete question; card 2 gives the
-  strongest position A; card 3 gives the strongest position B; optional card 4
-  says what remains unresolved.
+  the generation/media shows or why the community cares. Merge them when one
+  card covers it.
+- technical_finding: card 1 states the problem or discovery with its
+  evidence; card 2 gives the workaround or next step, if there is one.
+- tool_workflow_update: card 1 says what changed and how it was tested;
+  card 2 gives caveats or proof, if needed.
+- community_debate: card 1 states the question and the strongest position;
+  card 2 gives the opposing position. Add a third only if something key is
+  unresolved.
 - generation_showcase: a themed showcase of recent generations. Each card
   spotlights one generation: creator/tool, a short admiring caption, and why it
   works. Attach that generation's media to its card. One card is fine when a
