@@ -2214,6 +2214,23 @@ class AdminChatCog(commands.Cog):
             await self._handle_admin_message(message)
             return
 
+        # Non-admin DMs: hand the message to the compute surface, which owns the
+        # deterministic grantee fast-path (status/balance/stop/kill/rescue/start/
+        # set-key) plus the natural-language fallback. Admin DM behaviour above is
+        # completely untouched, and an author with no compute grant is ignored
+        # silently — so a stranger's DM is no more noisy than before.
+        if isinstance(message.channel, discord.DMChannel):
+            getter = getattr(self.bot, "get_cog", None)
+            compute_cog = getter("ComputeCog") if callable(getter) else None
+            handler = getattr(compute_cog, "handle_grantee_dm", None)
+            if callable(handler):
+                try:
+                    if await handler(message):
+                        return
+                except Exception:
+                    logger.error("[AdminChat] Compute DM routing failed", exc_info=True)
+            return
+
         if message.guild is None:
             return
 

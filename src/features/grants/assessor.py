@@ -8,11 +8,30 @@ from typing import Optional
 from src.features.grants.pricing import GPU_RATES, calculate_grant_cost, max_grant_hours, max_grant_usd
 from src.common.soul import BOT_VOICE
 from src.common.llm.routing import get_llm_for, route
+from src.features.compute import catalog as compute_catalog
 
 logger = logging.getLogger('DiscordBot')
 
 DEFAULT_GRANTS_MAX_TOKENS = 4096
 MIN_GRANTS_MAX_TOKENS = 512
+MODAL_GRANT_GPU_TYPES = ("L40S", "A100_80GB", "H100")
+
+#: Auto-approval ceiling for one initial Modal compute grant, in USD. Matches
+#: the pilot budget: a $75 grant is the most the bot funds without a human.
+DEFAULT_MAX_INITIAL_GRANT_USD = 75.0
+
+# Appended to the reviewer system prompt in Modal mode so the reviewer reasons
+# about SSH compute grants, not SOL payouts. Braces are filled by
+# ``_build_system_prompt`` — never pass this through ``_fill_prompt_template``.
+MODAL_GRANT_MODE_INSTRUCTIONS = """### Modal compute grant mode (overrides the SOL payout text above)
+This deployment issues Modal compute grants, not SOL payouts. An approved applicant receives a GPU SSH sandbox on their own persistent volume instead of a cryptocurrency payment; never ask for a Solana wallet address and never describe a token payout.
+
+Allowed `gpu_type` values are exactly: {modal_gpus}. Recommend one from the project's VRAM and throughput needs.
+Allowed `recommended_hours` are {modal_min_hours} to {modal_max_hours}. First-time applicants (no prior funded grant) are capped at {modal_first_timer_hours} hours; returning grantees may be recommended more, up to {modal_max_hours}.
+Pilot sizing, enforced mechanically on top of your verdict: an `approved` decision is auto-approved only while its priced credit is at most ${modal_auto_usd:.0f} — 10-28h L40S, 10-19h A100_80GB, or 10-12h H100. Larger legitimate asks (up to {modal_max_hours} hours) return `needs_review` with your gpu_type and recommended_hours so a human admin decides; never shrink a request you believe is merited just to fit the auto-approval ceiling.
+Credit is metered against real Modal usage at the catalog rate. A grant whose credit runs out becomes `depleted`, and the grantee can request a re-up in their public thread.
+After approval the grantee starts a machine by DMing the bot `start <gpu>` or by @mentioning the bot in their grant thread, e.g. `@bot start H100` or `@bot re-up 20`.
+The approval criteria, merit assessment, and first-timer 'start small' rules above still apply."""
 
 CONCURRENT_GRANTS_POLICY = """### Mandatory grant review policy (overrides any conflicting instruction above)
 The current per-grant cap is ${max_grant_usd:.0f}, equivalent to {max_grant_hours} H100 hours including fees. Recommendations from 10 to {max_grant_hours} hours are allowed when their calculated cost fits that cap; the first-time applicant cap remains 10 hours by default. Ignore older limits in a stored prompt.
@@ -59,6 +78,21 @@ def first_timer_max_hours() -> int:
         return max(int(os.getenv('GRANTS_FIRST_TIMER_MAX_HOURS', '10')), 1)
     except ValueError:
         return 10
+
+
+def compute_max_initial_grant_usd() -> float:
+    """Auto-approval ceiling, in USD, for one initial Modal compute grant.
+
+    The pilot auto-approves a single grant only while its priced credit fits
+    this ceiling; anything larger is escalated to an admin approval button
+    rather than being silently refused. Env-tunable, and a non-positive or
+    unparseable value falls back to the pilot default.
+    """
+    try:
+        value = float(os.getenv('COMPUTE_MAX_INITIAL_GRANT_USD', str(DEFAULT_MAX_INITIAL_GRANT_USD)))
+    except ValueError:
+        return DEFAULT_MAX_INITIAL_GRANT_USD
+    return value if value > 0 else DEFAULT_MAX_INITIAL_GRANT_USD
 
 
 def grants_max_tokens() -> int:
@@ -156,13 +190,35 @@ Use "needs_review" for a specific unresolved concern that merits a human decisio
 Use "spam" for posts that are clearly not real applications — e.g. test posts, gibberish, jokes, off-topic messages, or obvious low-effort spam. These threads will be silently deleted."""
 
 
-def _build_system_prompt(server_config=None, guild_id: Optional[int] = None) -> str:
-    gpu_info = '\n'.join(f'- {name}: ${rate:.2f}/hr' for name, rate in GPU_RATES.items())
+def _modal_gpu_info() -> str:
+    """GPU list for the Modal launch catalog (no SOL fee buffer framing)."""
+    return '\n'.join(
+        f'- {spec.key}: ${spec.rate_usd_per_hour:.2f}/hr ({spec.vram_gb} GB VRAM)'
+        for spec in compute_catalog.list_enabled_gpus()
+        if spec.key in MODAL_GRANT_GPU_TYPES
+    )
+
+
+def _build_system_prompt(server_config=None, guild_id: Optional[int] = None, *,
+                         modal_mode: bool = False) -> str:
+    if modal_mode:
+        gpu_info = _modal_gpu_info()
+    else:
+        gpu_info = '\n'.join(f'- {name}: ${rate:.2f}/hr' for name, rate in GPU_RATES.items())
     prompt = _load_prompt(
         server_config, guild_id, 'prompt_grants_assessor_system', SYSTEM_PROMPT,
         configured_appendix=CONCURRENT_GRANTS_POLICY,
     )
-    return _fill_prompt_template(prompt, gpu_info)
+    prompt = _fill_prompt_template(prompt, gpu_info)
+    if modal_mode:
+        prompt += "\n\n" + MODAL_GRANT_MODE_INSTRUCTIONS.format(
+            modal_gpus=', '.join(MODAL_GRANT_GPU_TYPES),
+            modal_min_hours=compute_catalog.MIN_GRANT_HOURS,
+            modal_max_hours=compute_catalog.MAX_GRANT_HOURS,
+            modal_first_timer_hours=compute_catalog.FIRST_TIMER_MAX_HOURS,
+            modal_auto_usd=compute_max_initial_grant_usd(),
+        )
+    return prompt
 
 
 def _parse_json(text: str) -> dict:
@@ -176,13 +232,76 @@ def _parse_json(text: str) -> dict:
     return json.loads(cleaned)
 
 
-def _validate(result: dict, first_grant: bool = False) -> str | None:
+def _validate_modal_approval(result: dict, *, first_grant: bool,
+                             max_initial_grant_usd: Optional[float] = None) -> str | None:
+    """Modal-compute approval validation: catalog GPUs, catalog hour bounds.
+
+    Priced by :mod:`src.features.compute.catalog` (micro-USD, no 10% SOL fee
+    buffer). ``first_grant`` applies the catalog's first-timer cap.
+
+    ``max_initial_grant_usd`` (default :func:`compute_max_initial_grant_usd`)
+    is the pilot's auto-approval ceiling. An ``approved`` verdict priced above
+    it is legitimate but not ours to fund unattended, so ``result`` is escalated
+    in place to ``needs_review`` for the admin approval buttons — the caller
+    still sees "no validation error", because nothing about the ask is invalid.
+    """
+    gpu_type = result.get('gpu_type')
+    if not gpu_type or gpu_type not in MODAL_GRANT_GPU_TYPES:
+        return f"Invalid gpu_type: '{gpu_type}'. Must be one of {list(MODAL_GRANT_GPU_TYPES)}"
+    hours = result.get('recommended_hours')
+    if (not hours or isinstance(hours, bool) or not isinstance(hours, (int, float))
+            or not (compute_catalog.MIN_GRANT_HOURS <= hours <= compute_catalog.MAX_GRANT_HOURS)):
+        return (
+            f"Invalid recommended_hours: {hours}. Must be a number between "
+            f"{compute_catalog.MIN_GRANT_HOURS} and {compute_catalog.MAX_GRANT_HOURS}"
+        )
+    if first_grant and hours > compute_catalog.FIRST_TIMER_MAX_HOURS:
+        return (
+            f"First-time applicants (no prior funded grant) are capped at "
+            f"{compute_catalog.FIRST_TIMER_MAX_HOURS} hours (start small). Reduce "
+            f"recommended_hours to at most {compute_catalog.FIRST_TIMER_MAX_HOURS}, "
+            f"or return decision 'needs_review' with your recommendation if the "
+            f"project genuinely needs more."
+        )
+    try:
+        credit_micros = compute_catalog.usd_micros_for_hours(gpu_type, hours)
+    except (KeyError, ValueError) as exc:
+        return f"Could not price this grant from the compute catalog: {exc}"
+    if credit_micros <= 0:
+        return "Computed compute credit must be positive; adjust gpu_type or recommended_hours."
+    cap_usd = max_initial_grant_usd if max_initial_grant_usd is not None else compute_max_initial_grant_usd()
+    cap_micros = int(round(cap_usd * 1_000_000))
+    if credit_micros > cap_micros:
+        result['decision'] = 'needs_review'
+        result['review_reason'] = 'above_auto_approval_cap'
+        result['response'] = (
+            f"This looks fundable at {gpu_type} / {hours:g} hours — but that comes to "
+            f"${credit_micros / 1_000_000:,.2f}, above the ${cap_usd:,.0f} we auto-approve per grant. "
+            f"A moderator will review it here and you'll be told either way."
+        )
+        logger.info(
+            "Grant assessor escalated an oversized approval to needs_review: %s / %sh = $%.2f > $%.0f cap",
+            gpu_type, hours, credit_micros / 1_000_000, cap_usd,
+        )
+    return None
+
+
+def _validate(result: dict, first_grant: bool = False, *, modal_mode: bool = False,
+              max_initial_grant_usd: Optional[float] = None) -> str | None:
     """Validate assessment structure. Returns error string or None if valid.
 
-    ``first_grant`` (no paid grants in the applicant's history) enforces the
-    'start small' rule mechanically: approved hours are capped at
+    ``first_grant`` (no prior funded grants in the applicant's history) enforces
+    the 'start small' rule mechanically: approved hours are capped at
     first_timer_max_hours(). The LLM loop feeds the error back so the agent
     adjusts — the agent still makes the decision, within the bound.
+
+    ``modal_mode`` switches the approved-branch validation to the Modal compute
+    catalog (GPU keys, hour bounds, micro-USD credit) instead of the SOL
+    GPU_RATES/fee-buffer path. Default False keeps legacy behaviour exact.
+
+    ``max_initial_grant_usd`` overrides the Modal pilot's auto-approval ceiling
+    (see :func:`compute_max_initial_grant_usd`); an approval above it is
+    escalated in place to ``needs_review`` for the admin approval buttons.
     """
     required = ['reasoning', 'decision', 'response']
     for field in required:
@@ -193,6 +312,10 @@ def _validate(result: dict, first_grant: bool = False) -> str | None:
         return f"Invalid decision: '{result['decision']}'. Must be 'approved', 'rejected', 'needs_info', 'needs_review', or 'spam'"
 
     if result['decision'] == 'approved':
+        if modal_mode:
+            return _validate_modal_approval(
+                result, first_grant=first_grant, max_initial_grant_usd=max_initial_grant_usd
+            )
         if not result.get('gpu_type') or result['gpu_type'] not in GPU_RATES:
             return f"Invalid gpu_type: '{result.get('gpu_type')}'. Must be one of {list(GPU_RATES.keys())}"
         hours = result.get('recommended_hours')
@@ -400,8 +523,12 @@ def _render_grant_history(grant_history: list[dict]) -> str:
 async def assess_application(thread_content: str, grant_history: list | None = None,
                              engagement: dict | None = None,
                              guild_id: Optional[int] = None,
-                             server_config=None) -> dict:
+                             server_config=None, *, modal_mode: bool = False) -> dict:
     """Assess a grant application using the configured LLM with structured output and retry.
+
+    ``modal_mode`` (Modal compute grants) switches the prompt and validation to
+    the compute catalog and treats active/depleted/completed grants as evidence
+    of a returning grantee. Default False preserves legacy SOL behaviour.
 
     Returns:
         dict with keys: reasoning, decision, response, gpu_type, recommended_hours
@@ -409,7 +536,9 @@ async def assess_application(thread_content: str, grant_history: list | None = N
     Raises:
         RuntimeError if all attempts fail
     """
-    system_prompt = _build_system_prompt(server_config=server_config, guild_id=guild_id)
+    system_prompt = _build_system_prompt(
+        server_config=server_config, guild_id=guild_id, modal_mode=modal_mode,
+    )
     client_name = route('grants').client
 
     user_content = f'Please review this grant application:\n\n{thread_content}'
@@ -437,7 +566,13 @@ async def assess_application(thread_content: str, grant_history: list | None = N
 
     max_attempts = 3
     last_error = None
-    first_grant = not any(g.get('status') == 'paid' for g in (grant_history or []))
+    # A grantee counts as "returning" once any prior grant was funded — including
+    # Modal compute grants, whose lifecycle is active/depleted/completed rather
+    # than the legacy 'paid' status.
+    first_grant = not any(
+        g.get('status') in ('paid', 'active', 'depleted', 'completed')
+        for g in (grant_history or [])
+    )
 
     for attempt in range(max_attempts):
         call_kwargs = {'max_tokens': grants_max_tokens(), 'temperature': 0.3}
@@ -477,7 +612,7 @@ async def assess_application(thread_content: str, grant_history: list | None = N
             continue
 
         # Validate structure
-        validation_error = _validate(result, first_grant=first_grant)
+        validation_error = _validate(result, first_grant=first_grant, modal_mode=modal_mode)
         if validation_error:
             last_error = validation_error
             logger.warning(f"Grant assessor attempt {attempt + 1}: {last_error}")

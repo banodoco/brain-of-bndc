@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 from uuid import uuid4
@@ -12,8 +13,18 @@ import discord
 from discord.ext import commands, tasks
 
 from src.common.db_handler import WalletUpdateBlockedError
+from src.common.llm.billing_breaker import (
+    admin_billing_alert_message,
+    billing_paused as _billing_paused,
+    billing_paused_message,
+    is_billing_error as _is_billing_error,
+    note_billing_paused as _note_billing_paused,
+)
+from src.features.compute import catalog as compute_catalog
 from src.features.grants.assessor import (
+    MODAL_GRANT_GPU_TYPES,
     assess_application,
+    compute_max_initial_grant_usd,
     interpret_admin_decision,
     is_application_content_sufficient,
 )
@@ -38,16 +49,12 @@ _ADMIN_REVIEW_FAILURE_MESSAGE = (
     "The application remains queued for manual review; please try again shortly."
 )
 
-# Billing circuit-breaker: once we hit a 402, stop hammering the provider
-# and stop spamming the grants channel. A single admin DM is sent; all
-# subsequent review attempts until _BILLING_COOLDOWN_S has elapsed just
-# post the friendly _BILLING_PAUSED_MESSAGE without touching the LLM.
-_BILLING_PAUSED_MESSAGE = (
-    "Grants reviews are temporarily paused — LLM credits are exhausted "
-    "(402 Insufficient Balance). Your application is saved and will be "
-    "reviewed automatically once credits are refilled. No need to repost."
-)
-_BILLING_COOLDOWN_S = 3600  # 1 hour after a 402 before we retry the provider
+# Billing circuit-breaker: the detector, cooldown state, and operator/applicant
+# copy all live in one shared module (src.common.llm.billing_breaker) so every
+# LLM-backed feature pauses on the same 402 signal. The aliases imported above
+# (_is_billing_error / _billing_paused / _note_billing_paused) keep this
+# module's historical names working unchanged.
+_BILLING_PAUSED_MESSAGE = billing_paused_message()
 _DELIVERY_ACK_MARKER = '**Grant progress update recorded**'
 _DELIVERY_ACK_MARKERS = (
     _DELIVERY_ACK_MARKER,  # legacy marker; retain for crash recovery dedupe
@@ -105,20 +112,73 @@ def _is_delivery_ack(message: Any, bot_id: int, source_message_id: int) -> bool:
         and getattr(reference, 'message_id', None) == source_message_id
         and any(marker in (getattr(message, 'content', '') or '') for marker in _DELIVERY_ACK_MARKERS)
     )
-_billing_paused_until: float = 0  # monotonic-ish via time.time()
+# Statuses that accept applicant follow-ups: legacy SOL 'paid' plus the Modal
+# compute lifecycle ('active' -> 'depleted' -> 'completed').
+_DELIVERY_ELIGIBLE_STATUSES = ('paid', 'active', 'depleted', 'completed')
 
-def _is_billing_error(exc: Exception) -> bool:
-    msg = str(exc)
-    return "402" in msg or "Insufficient Balance" in msg or "insufficient" in msg.lower() or "billing exhausted" in msg.lower()
+# A message with a link, attachment, embed, or a substantial body is treated as
+# possible progress evidence and ingested before any compute re-up check.
+_PROGRESS_MIN_CHARS = 120
 
-def _billing_paused() -> bool:
-    import time
-    return time.time() < _billing_paused_until
+# Machine / account verbs that should reach the compute agent when an applicant
+# talks to the bot in their grant thread. An explicit @mention always routes.
+_MODAL_COMPUTE_INTENT_RE = re.compile(
+    r"\b(start|stop|kill|rescue|restart|status|balance|re-?up|top-?up|"
+    r"ssh|sandbox|machine|gpu|h100|a100|l40s|hours?|credit)\b",
+    re.IGNORECASE,
+)
 
-def _note_billing_paused():
-    global _billing_paused_until
-    import time
-    _billing_paused_until = time.time() + _BILLING_COOLDOWN_S
+
+def _parse_ts(value: Any) -> Optional[datetime]:
+    """Parse a datetime or ISO-8601 string into an aware UTC datetime."""
+    parsed = value
+    if not parsed:
+        return None
+    if isinstance(parsed, str):
+        try:
+            parsed = datetime.fromisoformat(parsed.replace('Z', '+00:00'))
+        except ValueError:
+            return None
+    if not isinstance(parsed, datetime):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _delivery_epoch(grant: dict) -> Optional[datetime]:
+    """When a grant became reportable: ``paid_at`` for SOL grants, else the
+    Modal activation/approval time (Modal grants have no ``paid_at``)."""
+    for key in ('paid_at', 'compute_activated_at', 'approved_at'):
+        parsed = _parse_ts(grant.get(key))
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _has_progress_evidence(message: Any) -> bool:
+    """Heuristic: does this message look like a delivery/progress report?"""
+    if getattr(message, 'attachments', None) or getattr(message, 'embeds', None):
+        return True
+    content = getattr(message, 'content', '') or ''
+    if 'http://' in content or 'https://' in content:
+        return True
+    return len(content.strip()) >= _PROGRESS_MIN_CHARS
+
+
+def _mentions_bot(message: Any, bot_user: Any) -> bool:
+    bot_id = getattr(bot_user, 'id', None)
+    if bot_id is None:
+        return False
+    return any(getattr(m, 'id', None) == bot_id for m in getattr(message, 'mentions', []) or [])
+
+
+def _looks_like_compute_turn(message: Any, bot_user: Any) -> bool:
+    """Route an applicant message to the compute agent when it @mentions the bot
+    or names a machine / re-up action; other chatter stays unhandled."""
+    if _mentions_bot(message, bot_user):
+        return True
+    return bool(_MODAL_COMPUTE_INTENT_RE.search(getattr(message, 'content', '') or ''))
 
 
 async def _find_posted_verdict(thread: discord.Thread) -> str | None:
@@ -131,6 +191,31 @@ async def _find_posted_verdict(thread: discord.Thread) -> str | None:
             if marker in content:
                 return marker
     return None
+
+
+def _hours_text(hours: float) -> str:
+    """``10.0`` -> ``"10h"``, ``4.51`` -> ``"4.5h"``, ``0.5`` -> ``"30m"``."""
+    if hours >= 10:
+        return f"{hours:.0f}h"
+    if hours >= 1:
+        return f"{round(hours, 1):g}h"
+    return f"{max(1, round(hours * 60))}m"
+
+
+def _gpu_hours_breakdown(credit_micros: int) -> str:
+    """``"10h on L40S, 7h on A100 80GB, 4.5h on H100"`` for a credit balance.
+
+    The credit works on *any* launch GPU, so the approval spells out what it
+    buys on each rather than quoting one number the artist has to convert.
+    """
+    parts = []
+    for key in MODAL_GRANT_GPU_TYPES:
+        try:
+            hours = compute_catalog.hours_for_usd_micros(key, int(credit_micros))
+        except (KeyError, ValueError):
+            continue
+        parts.append(f"{_hours_text(hours)} on {key.replace('_', ' ')}")
+    return ", ".join(parts)
 
 
 class GrantsCog(commands.Cog):
@@ -247,7 +332,7 @@ class GrantsCog(commands.Cog):
             for row in self.delivery_store.pending(guild.id, limit=100):
                 try:
                     grant = self.db.get_grant_by_thread(row['thread_id'], guild_id=guild.id)
-                    if not grant or grant.get('status') != 'paid':
+                    if not grant or grant.get('status') not in _DELIVERY_ELIGIBLE_STATUSES:
                         continue
                     thread = self.bot.get_channel(int(row['thread_id']))
                     if thread is None:
@@ -281,15 +366,11 @@ class GrantsCog(commands.Cog):
                 visited_threads += 1
                 try:
                     grant = self.db.get_grant_by_thread(thread.id, guild_id=guild.id)
-                    if not grant or grant.get('status') != 'paid':
+                    if not grant or grant.get('status') not in _DELIVERY_ELIGIBLE_STATUSES:
                         continue
-                    paid_at = grant.get('paid_at')
-                    if not paid_at:
+                    paid_at = _delivery_epoch(grant)
+                    if paid_at is None:
                         continue
-                    if isinstance(paid_at, str):
-                        paid_at = datetime.fromisoformat(paid_at.replace('Z', '+00:00'))
-                    if paid_at.tzinfo is None:
-                        paid_at = paid_at.replace(tzinfo=timezone.utc)
                     cursors = getattr(self, '_delivery_recovery_message_cursors', None)
                     if cursors is None:
                         cursors = self._delivery_recovery_message_cursors = {}
@@ -453,7 +534,7 @@ class GrantsCog(commands.Cog):
                     if getattr(self, 'admin_id', None):
                         user = self.bot.get_user(self.admin_id) or await self.bot.fetch_user(self.admin_id)
                         if user:
-                            await user.send(f"Grants LLM billing exhausted (402) — paused reviews for {_BILLING_COOLDOWN_S//60} min. Please refill OpenRouter credits at https://openrouter.ai/credits. Thread {thread_id} triggered it.")
+                            await user.send(admin_billing_alert_message(str(e)) + f" Thread {thread_id} triggered it.")
                 except Exception:
                     pass
                 return
@@ -527,12 +608,23 @@ class GrantsCog(commands.Cog):
         if not grant:
             return
 
-        # Paid recipients may report delivery after funding. Route the original
-        # applicant first, including when that person is also the configured
-        # admin. No other paid-thread author enters moderation or wallet flows.
-        if grant.get('status') == 'paid':
-            if int(message.author.id) == int(grant.get('applicant_id', -1)):
+        # Funded grants accept applicant follow-ups only. Legacy SOL grants
+        # ('paid') ingest delivery updates; Modal compute grants additionally
+        # route machine / re-up turns to the compute agent. The owner-only check
+        # comes first: a third party in a public thread can never hijack
+        # delivery, re-ups, or machine commands, even if they are the admin.
+        if grant.get('status') in _DELIVERY_ELIGIBLE_STATUSES:
+            if int(message.author.id) != int(grant.get('applicant_id', -1)):
+                return
+            if grant.get('grant_mode') == 'modal_compute':
+                await self._handle_modal_applicant_message(message, grant)
+            else:
                 await self._process_delivery_update(message, grant)
+            return
+
+        # Modal grants in needs_review are decided with the persistent admin
+        # buttons; never route an admin's free text through the SOL interpreter.
+        if grant.get('grant_mode') == 'modal_compute' and grant.get('status') == 'needs_review':
             return
 
         # Moderator decisions are only accepted while a grant is awaiting
@@ -613,22 +705,18 @@ class GrantsCog(commands.Cog):
                 )
 
     async def _process_delivery_update(self, message: discord.Message, grant: dict) -> None:
-        """Persist, assess and acknowledge one applicant message in a paid grant."""
+        """Persist, assess and acknowledge one applicant message in a funded grant."""
         if not self.delivery_store:
             raise RuntimeError('Grant delivery storage is not configured')
-        if grant.get('status') != 'paid' or not grant.get('paid_at'):
+        if grant.get('status') not in _DELIVERY_ELIGIBLE_STATUSES:
             return
-        paid_at = grant['paid_at']
-        if isinstance(paid_at, str):
-            paid_at = datetime.fromisoformat(paid_at.replace('Z', '+00:00'))
+        epoch = _delivery_epoch(grant)
         created_at = getattr(message, 'created_at', None)
-        if created_at is None:
+        if epoch is None or created_at is None:
             return
-        if paid_at.tzinfo is None:
-            paid_at = paid_at.replace(tzinfo=timezone.utc)
         if created_at.tzinfo is None:
             created_at = created_at.replace(tzinfo=timezone.utc)
-        if created_at <= paid_at:
+        if created_at <= epoch:
             return
         if int(message.id) == int(message.channel.id):
             return
@@ -828,6 +916,7 @@ class GrantsCog(commands.Cog):
                 engagement=engagement,
                 guild_id=getattr(thread.guild, 'id', None),
                 server_config=getattr(self.db, 'server_config', None),
+                modal_mode=self._is_modal_mode(),
             )
         except Exception as e:
             if _is_billing_error(e):
@@ -839,7 +928,7 @@ class GrantsCog(commands.Cog):
                     if getattr(self, 'admin_id', None):
                         user = self.bot.get_user(self.admin_id) or await self.bot.fetch_user(self.admin_id)
                         if user:
-                            await user.send(f"Grants LLM billing exhausted (402) — paused reviews for {_BILLING_COOLDOWN_S//60} min. Please refill OpenRouter credits at https://openrouter.ai/credits. Thread {thread_id} triggered it.")
+                            await user.send(admin_billing_alert_message(str(e)) + f" Thread {thread_id} triggered it.")
                 except Exception:
                     pass
                 return
@@ -906,6 +995,7 @@ class GrantsCog(commands.Cog):
                 engagement=engagement,
                 guild_id=getattr(thread.guild, 'id', None),
                 server_config=getattr(self.db, 'server_config', None),
+                modal_mode=self._is_modal_mode(),
             )
         except Exception:
             logger.error(
@@ -1027,6 +1117,318 @@ class GrantsCog(commands.Cog):
             except Exception as e:
                 logger.warning(f"GrantsCog: failed to apply tag '{tag_name}' to thread {thread.id}: {e}")
 
+    # ========== Modal compute grants ==========
+
+    def _is_modal_mode(self) -> bool:
+        """True when Modal compute admissions are live for this bot.
+
+        Reads the shared ComputeService wired onto the bot; an absent service or
+        paused admissions keeps the legacy SOL path fully in force.
+        """
+        compute_service = getattr(self.bot, "compute_service", None)
+        if not compute_service:
+            return False
+        try:
+            return bool(compute_service.admissions_enabled())
+        except Exception:
+            logger.error("GrantsCog: admissions check failed; treating as legacy mode", exc_info=True)
+            return False
+
+    def _get_compute_cog(self):
+        get_cog = getattr(self.bot, "get_cog", None)
+        return get_cog("ComputeCog") if callable(get_cog) else None
+
+    @staticmethod
+    def _load_compute_view(name: str):
+        """Import a persistent compute view lazily (keeps legacy imports clean)."""
+        try:
+            from src.features.compute import views as compute_views
+        except Exception:
+            logger.error("GrantsCog: compute views unavailable; cannot post persistent controls")
+            return None
+        view_cls = getattr(compute_views, name, None)
+        if view_cls is None:
+            logger.error(f"GrantsCog: compute view {name} is unavailable")
+        return view_cls
+
+    async def _handle_modal_applicant_message(self, message: discord.Message, grant: dict) -> None:
+        """Applicant message in an active/depleted Modal compute grant thread.
+
+        Progress evidence is ingested first so a re-up request is reviewed
+        against fresh delivery updates; then machine / re-up turns are routed to
+        the compute agent. Third parties never reach here (owner-checked).
+        """
+        thread = message.channel
+        thread_id = int(getattr(thread, 'id', 0) or 0)
+        if thread_id in self._processing_threads:
+            return
+        if _has_progress_evidence(message):
+            try:
+                await self._process_delivery_update(message, grant)
+            except Exception:
+                logger.error(
+                    f"GrantsCog: modal delivery update failed for thread {thread_id}",
+                    exc_info=True,
+                )
+        if not _looks_like_compute_turn(message, getattr(self.bot, 'user', None)):
+            return
+        self._processing_threads.add(thread_id)
+        try:
+            await self._run_modal_compute_turn(message, thread)
+        finally:
+            self._processing_threads.discard(thread_id)
+
+    async def _run_modal_compute_turn(self, message: discord.Message, thread) -> None:
+        """Route one applicant forum turn through the compute agent and attach the
+        re-up approval buttons when the agent queued a top-up."""
+        runner = getattr(self._get_compute_cog(), "run_forum_compute_turn", None)
+        if not callable(runner):
+            logger.info("GrantsCog: ComputeCog forum runner unavailable; skipping compute turn")
+            return
+        try:
+            result = await runner(
+                message,
+                grant_thread_id=int(thread.id),
+                fallback_channel=thread,
+            )
+        except Exception:
+            logger.error(f"GrantsCog: compute forum turn failed for thread {thread.id}", exc_info=True)
+            return
+        await self._maybe_post_admin_reup_view(result, thread)
+
+    async def _maybe_post_admin_reup_view(self, result, thread) -> None:
+        """Post AdminReupApprovalView for any tool action that queued a re-up."""
+        for action in getattr(result, 'actions', None) or []:
+            payload = action.get('result') if isinstance(action, dict) else None
+            if not isinstance(payload, dict) or not payload.get('attach_admin_reup_button'):
+                continue
+            request_id = payload.get('request_id')
+            if request_id is None:
+                continue
+            await self._post_admin_reup_view(thread, int(request_id))
+
+    async def _post_admin_reup_view(self, thread, request_id: int) -> None:
+        view_cls = self._load_compute_view("AdminReupApprovalView")
+        if view_cls is None:
+            return
+        try:
+            await thread.send(
+                f"{self._admin_mention} **Compute re-up needs approval** — request `{request_id}`.",
+                view=view_cls(int(request_id)),
+            )
+        except Exception:
+            logger.error(f"GrantsCog: failed to post re-up approval view {request_id}", exc_info=True)
+
+    async def _post_admin_grant_view(self, thread) -> None:
+        view_cls = self._load_compute_view("AdminGrantApprovalView")
+        if view_cls is None:
+            return
+        try:
+            await thread.send(
+                f"{self._admin_mention} **Compute grant review** — approve or reject this application:",
+                view=view_cls(int(thread.id)),
+            )
+        except Exception:
+            logger.error(f"GrantsCog: failed to post grant approval view for thread {thread.id}", exc_info=True)
+
+    async def _handle_modal_approval(self, thread: discord.Thread, assessment: dict) -> None:
+        """Approve a Modal compute grant: credit the pool, tag, and post a receipt."""
+        thread_id = thread.id
+        guild_id = thread.guild.id
+        gpu_type = assessment['gpu_type']
+        hours = assessment['recommended_hours']
+        compute_service = getattr(self.bot, "compute_service", None)
+        if compute_service is None:
+            self.db.update_grant_status(thread_id, guild_id=guild_id, status='needs_review')
+            await thread.send(
+                f"{self._admin_mention} compute is not configured; this approved grant needs manual handling."
+            )
+            return
+        try:
+            credit_micros = compute_catalog.usd_micros_for_hours(gpu_type, hours)
+        except (KeyError, ValueError) as exc:
+            logger.error(f"GrantsCog: modal approval pricing failed for thread {thread_id}: {exc}")
+            self.db.update_grant_status(thread_id, guild_id=guild_id, status='needs_review')
+            await thread.send(f"{self._admin_mention} I couldn't price this compute grant; it needs manual review.")
+            return
+        actor_id = int(getattr(getattr(self.bot, 'user', None), 'id', 0) or 0)
+        try:
+            result = await compute_service.approve_initial_grant(
+                int(guild_id), int(thread_id), gpu_type, float(hours), int(credit_micros),
+                actor_id=actor_id,
+                is_admin_override=False,  # assessor-path approval: inside the auto cap
+            )
+        except Exception as exc:
+            logger.error(f"GrantsCog: modal approval failed for thread {thread_id}: {exc}", exc_info=True)
+            result = None
+        if not result or not result.get('ok'):
+            detail = (result or {}).get('error') or (result or {}).get('detail') or 'unknown_error'
+            logger.error(f"GrantsCog: modal approval refused for thread {thread_id}: {detail}")
+            self.db.update_grant_status(thread_id, guild_id=guild_id, status='needs_review')
+            await thread.send(
+                f"{self._admin_mention} I couldn't activate this compute grant ({detail}); it needs manual review."
+            )
+            return
+
+        await self._apply_tag(thread, 'accepted')
+        await self._apply_tag(thread, 'active')
+        credit_usd = credit_micros / 1_000_000
+        # A real mention — an artist cannot be expected to guess the bot's name,
+        # and a literal backticked `@bot` is not a mention at all.
+        bot_id = getattr(getattr(self.bot, 'user', None), 'id', None)
+        bot_mention = f"<@{bot_id}>" if bot_id else "me"
+        await thread.send(
+            f"<@{thread.owner_id}> **Grant approved \u2014 ${credit_usd:,.2f} of GPU time**\n\n"
+            f"{assessment['response']}\n\n"
+            f"That is about {_gpu_hours_breakdown(int(credit_micros))} \u2014 pick per "
+            f"machine and mix them as you like.\n\n"
+            f"**Next:** DM me `start` and I'll reply with one message; paste it into "
+            f"Claude Code, Codex or Cursor, or run it in a terminal. You can also "
+            f"mention {bot_mention} here.\n"
+            f"Can't DM me? Turn on Direct Messages for this server "
+            f"(server name \u2192 Privacy Settings).\n\n"
+            f"Post progress here; this thread is your public record. Your DM with me "
+            f"is your machine.\n\n"
+            f"{self._admin_mention}"
+        )
+        self.db.update_grant_status(
+            thread_id, 'active',
+            guild_id=guild_id,
+            gpu_type=gpu_type,
+            recommended_hours=hours,
+        )
+
+    async def _handle_modal_needs_review(self, thread: discord.Thread, assessment: dict,
+                                         llm_assessment: str) -> None:
+        """Park a Modal grant for admin approval with persistent buttons."""
+        thread_id = thread.id
+        guild_id = thread.guild.id
+        details = ""
+        if assessment.get('gpu_type') and assessment.get('recommended_hours'):
+            details = (
+                f"\n\n**Reviewer recommendation (pending approval):** "
+                f"{assessment['gpu_type']} / {assessment['recommended_hours']} hrs"
+            )
+        if assessment.get('review_reason') == 'above_auto_approval_cap':
+            details += (
+                f"\n\nThis ask is above the "
+                f"${compute_max_initial_grant_usd():,.0f} auto-approval ceiling, "
+                f"so it needs a moderator's sign-off."
+            )
+        # Persist the verdict first — the admin buttons read it back.
+        self.db.update_grant_status(
+            thread_id, 'needs_review', guild_id=guild_id, llm_assessment=llm_assessment,
+        )
+        await thread.send(
+            f"<@{thread.owner_id}> {assessment['response']}\n\n"
+            f"**This is not an approval yet** — a moderator will review your application. "
+            f"If you have additional links, examples, or details, share them here."
+            f"{details}\n"
+            f"{self._admin_mention} **Manual review needed**"
+        )
+        await self._post_admin_grant_view(thread)
+
+    async def handle_admin_grant_button(self, interaction, action: str, thread_id: int):
+        """Persistent admin approve/reject for a Modal grant parked in needs_review.
+
+        Wired through ``register_compute_views(grant_decision_handler=...)`` from
+        ComputeCog. Fail-closed: acts only while the grant is still in
+        ``needs_review``, and never credits a grant twice.
+        """
+        action = str(action or '')
+        if action not in ('approve', 'reject'):
+            return {'ok': False, 'error': 'invalid_action'}
+
+        guild_id = getattr(interaction, 'guild_id', None)
+        if guild_id is None:
+            guild_id = getattr(getattr(getattr(interaction, 'channel', None), 'guild', None), 'id', None)
+        grant = None
+        try:
+            if self.db and guild_id is not None:
+                grant = self.db.get_grant_by_thread(int(thread_id), guild_id=int(guild_id))
+        except Exception:
+            logger.error(f"GrantsCog: admin button lookup failed for thread {thread_id}", exc_info=True)
+        if not grant:
+            return {'ok': False, 'error': 'grant_not_found'}
+        if grant.get('status') != 'needs_review':
+            return {'ok': False, 'error': 'not_pending_review'}
+
+        compute_service = getattr(self.bot, 'compute_service', None)
+        if compute_service is None:
+            return {'ok': False, 'error': 'compute_unavailable'}
+
+        thread = None
+        get_channel = getattr(self.bot, 'get_channel', None)
+        if callable(get_channel):
+            thread = get_channel(int(thread_id))
+        if thread is None:
+            thread = getattr(interaction, 'channel', None)
+
+        if action == 'reject':
+            try:
+                self.db.update_grant_status(int(thread_id), 'rejected', guild_id=guild_id, rejected_at='now()')
+            except Exception:
+                logger.error(f"GrantsCog: admin reject failed for thread {thread_id}", exc_info=True)
+                return {'ok': False, 'error': 'reject_failed'}
+            if thread is not None:
+                try:
+                    await thread.send(
+                        f"<@{grant.get('applicant_id')}> Your compute grant application was **not approved** by a moderator."
+                    )
+                except Exception:
+                    pass
+                try:
+                    await thread.edit(archived=True)
+                except Exception:
+                    pass
+            return {'ok': True, 'decision': 'rejected'}
+
+        recommendation = {}
+        raw = grant.get('llm_assessment')
+        if raw:
+            try:
+                recommendation = json.loads(raw) if isinstance(raw, str) else dict(raw)
+            except (json.JSONDecodeError, TypeError, ValueError):
+                recommendation = {}
+        gpu_type = recommendation.get('gpu_type')
+        if not gpu_type or gpu_type not in MODAL_GRANT_GPU_TYPES:
+            return {'ok': False, 'error': 'no_recommendation'}
+        try:
+            hours = float(recommendation.get('recommended_hours'))
+        except (TypeError, ValueError):
+            return {'ok': False, 'error': 'no_recommendation'}
+        try:
+            credit_micros = compute_catalog.usd_micros_for_hours(gpu_type, hours)
+        except (KeyError, ValueError) as exc:
+            return {'ok': False, 'error': 'invalid_recommendation', 'detail': str(exc)}
+
+        actor_id = int(getattr(getattr(interaction, 'user', None), 'id', 0) or 0)
+        try:
+            result = await compute_service.approve_initial_grant(
+                int(guild_id), int(thread_id), gpu_type, hours, int(credit_micros),
+                actor_id=actor_id,
+                is_admin_override=True,  # a human admin pressed approve
+            )
+        except Exception as exc:
+            logger.error(f"GrantsCog: admin grant approval failed for thread {thread_id}: {exc}", exc_info=True)
+            return {'ok': False, 'error': 'approve_failed'}
+        if not result or not result.get('ok'):
+            return {'ok': False, 'error': str((result or {}).get('error') or 'approve_failed')}
+
+        if thread is not None:
+            await self._apply_tag(thread, 'accepted')
+            await self._apply_tag(thread, 'active')
+            credit_usd = credit_micros / 1_000_000
+            try:
+                await thread.send(
+                    f"\u2705 <@{grant.get('applicant_id')}> **Compute grant approved** by <@{actor_id}>.\n"
+                    f"- GPU: {gpu_type}\n- Hours: {hours}\n- Credit: ${credit_usd:,.2f}\n"
+                    f"Start a machine by DMing me `start {gpu_type}` or by @mentioning me here."
+                )
+            except Exception:
+                pass
+        return {'ok': True, 'decision': 'approved'}
+
     async def _handle_assessment(self, thread: discord.Thread, assessment: dict):
         """Handle an LLM assessment result — update DB and reply."""
         thread_id = thread.id
@@ -1035,8 +1437,17 @@ class GrantsCog(commands.Cog):
         response = assessment['response']
         reasoning = assessment['reasoning']
         # Persist the full validated verdict. Admin review needs the original
-        # decision, GPU, and hours as well as its private/public prose.
         llm_assessment = json.dumps(assessment)
+
+        # Modal compute grants use the catalog approval path and persistent admin
+        # buttons instead of the SOL wallet flow. Legacy grants are untouched.
+        if self._is_modal_mode():
+            if decision == 'approved':
+                await self._handle_modal_approval(thread, assessment)
+                return
+            if decision == 'needs_review':
+                await self._handle_modal_needs_review(thread, assessment, llm_assessment)
+                return
 
         if decision == 'spam':
             self.db.update_grant_status(thread_id, guild_id=guild_id, status='rejected', llm_assessment=llm_assessment,

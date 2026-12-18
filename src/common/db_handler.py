@@ -5710,6 +5710,726 @@ class DatabaseHandler:
             logger.error(f"Error fetching grant history for applicant {applicant_id}: {e}", exc_info=True)
             return []
 
+    # ========== Compute Grants (Modal) ==========
+    #
+    # Sync Supabase accessors for the ArtCompute Modal compute-grant lane.
+    # The RPC wrappers mirror 20261218120100_compute_grants_rpcs.sql one for
+    # one and hand its JSONB payload straight back, so every caller sees the
+    # same `ok`/`error` contract the SQL functions publish.
+    #
+    # GATING: the admissions feature flag only ever suppresses NEW admissions.
+    # `_gate_check` therefore guards the admission RPCs (approve, reserve,
+    # reup, treasury) and the account writes a fresh admission needs.
+    # Settlement RPCs (fail, meter, warning, finalize) deliberately skip it —
+    # Postgres enables `app.compute_settlement_bypass` for exactly those
+    # functions, so a guild disabled mid-run can never strand a sandbox or
+    # lose metered spend. Session-lifecycle writes (bind, activate, idle
+    # tracking) are ungated too: they belong to a machine that already exists.
+
+    _COMPUTE_OPEN_STATES = ('provisioning', 'running', 'stopping')
+    _COMPUTE_DELIVERY_STATES = ('assessed', 'acknowledged')
+    _COMPUTE_VERIFIED_CLASSIFICATIONS = ('progress', 'completed')
+    _COMPUTE_VERIFIED_VERIFICATIONS = ('recipient_reported', 'evidence_supported')
+    _COMPUTE_REDEEMED_REUP_STATES = ('approved_auto', 'approved_admin')
+    _COMPUTE_LEDGER_PAGE = 1000
+
+    def _compute_client(self):
+        """Return the Supabase service client, or None when storage is down."""
+        if not self.storage_handler or not self.storage_handler.supabase_client:
+            return None
+        return self.storage_handler.supabase_client
+
+    def _compute_select(self, table: str, columns: str = '*'):
+        """Start a SELECT on a compute table, or None when the read cannot run."""
+        client = self._compute_client()
+        if client is None:
+            logger.error(f"Supabase client not initialized for compute read on {table}")
+            return None
+        try:
+            return client.table(table).select(columns)
+        except Exception as e:
+            logger.error(f"Error starting compute read on {table}: {e}", exc_info=True)
+            return None
+
+    @staticmethod
+    def _compute_rows(result: Any) -> List[Dict]:
+        data = getattr(result, 'data', None)
+        if not data:
+            return []
+        if isinstance(data, dict):
+            return [data]
+        return list(data)
+
+    @classmethod
+    def _compute_first_row(cls, result: Any) -> Optional[Dict]:
+        rows = cls._compute_rows(result)
+        return rows[0] if rows else None
+
+    @staticmethod
+    def _compute_timestamp(value) -> Optional[str]:
+        """Normalise a datetime/ISO string to the ISO form Postgres accepts."""
+        if value is None or isinstance(value, str):
+            return value
+        if isinstance(value, datetime):
+            if value.tzinfo is None:
+                value = value.replace(tzinfo=timezone.utc)
+            return value.isoformat()
+        return str(value)
+
+    @staticmethod
+    def _compute_int(value) -> Optional[int]:
+        return None if value is None else int(value)
+
+    @staticmethod
+    def _compute_float(value) -> Optional[float]:
+        return None if value is None else float(value)
+
+    def _compute_rpc(self, name: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Invoke a compute RPC and normalise its JSONB payload to a dict.
+
+        Never raises: a transport failure surfaces as
+        ``{'ok': False, 'error': 'rpc_exception'}`` so callers can rely on the
+        same ``ok``/``error`` keys the SQL functions publish.
+        """
+        client = self._compute_client()
+        if client is None:
+            logger.error(f"Supabase client not initialized for compute RPC {name}")
+            return {'ok': False, 'error': 'storage_unavailable'}
+        try:
+            result = client.rpc(name, params).execute()
+        except Exception as e:
+            logger.error(f"Error calling compute RPC {name}: {e}", exc_info=True)
+            return {'ok': False, 'error': 'rpc_exception'}
+        data = getattr(result, 'data', None)
+        if isinstance(data, str):
+            try:
+                data = json.loads(data)
+            except (TypeError, ValueError):
+                data = None
+        if isinstance(data, dict):
+            return data
+        if isinstance(data, list) and data and isinstance(data[0], dict):
+            return data[0]
+        logger.error(f"Compute RPC {name} returned no payload: {data!r}")
+        return {'ok': False, 'error': 'empty_response'}
+
+    # ---- Admission RPCs (feature-flagged) ----
+
+    def approve_initial_modal_grant(self, guild_id: int, thread_id: int, gpu_type: str,
+                                    hours: float, credit_usd_micros: int,
+                                    actor_id: int,
+                                    is_admin_override: bool = False) -> Dict[str, Any]:
+        """Fund a grant application as a modal_compute grant (idempotent).
+
+        Admission path: gated, because it creates new compute credit. Without
+        ``is_admin_override`` the SQL layer refuses any credit above the pilot
+        ceiling (``server_config.compute_max_initial_grant_usd_micros``), and
+        while the pool's admissions kill-switch is on it refuses outright.
+        """
+        if not self._gate_check(guild_id):
+            return {'ok': False, 'error': 'guild_not_writable'}
+        return self._compute_rpc('approve_initial_modal_grant', {
+            'p_guild_id': guild_id,
+            'p_thread_id': thread_id,
+            'p_gpu_type': gpu_type,
+            'p_hours': self._compute_float(hours),
+            'p_credit_usd_micros': self._compute_int(credit_usd_micros),
+            'p_actor_id': actor_id,
+            'p_is_admin_override': bool(is_admin_override),
+        })
+
+    def reserve_compute_session(self, guild_id: int, grant_id: int, discord_user_id: int,
+                               gpu_type: str, image_name: str, rate_usd_micros_per_sec: int,
+                               is_rescue: bool = False,
+                               lease_seconds: int = 420) -> Dict[str, Any]:
+        """Reserve pool + grant budget and create a provisioning session.
+
+        Admission path: gated — this is the new-machine call the flag turns off.
+        """
+        if not self._gate_check(guild_id):
+            return {'ok': False, 'error': 'guild_not_writable'}
+        return self._compute_rpc('reserve_compute_session', {
+            'p_guild_id': guild_id,
+            'p_grant_id': grant_id,
+            'p_discord_user_id': discord_user_id,
+            'p_gpu_type': gpu_type,
+            'p_image_name': image_name,
+            'p_rate_usd_micros_per_sec': self._compute_int(rate_usd_micros_per_sec),
+            'p_is_rescue': bool(is_rescue),
+            'p_lease_seconds': self._compute_int(lease_seconds),
+        })
+
+    def submit_compute_reup(self, guild_id: int, thread_id: int, request_message_id: int,
+                            requested_by: int, gpu_type: str, requested_hours: float,
+                            computed_usd_micros: int, evidence_message_id: Optional[int] = None,
+                            has_verified_progress: bool = False) -> Dict[str, Any]:
+        """Submit a compute top-up: auto-approved within headroom, else parked.
+
+        Admission path: gated — an auto-approval issues new credit.
+        """
+        if not self._gate_check(guild_id):
+            return {'ok': False, 'error': 'guild_not_writable'}
+        return self._compute_rpc('submit_compute_reup', {
+            'p_guild_id': guild_id,
+            'p_thread_id': thread_id,
+            'p_request_message_id': request_message_id,
+            'p_requested_by': requested_by,
+            'p_gpu_type': gpu_type,
+            'p_requested_hours': self._compute_float(requested_hours),
+            'p_computed_usd_micros': self._compute_int(computed_usd_micros),
+            'p_evidence_message_id': evidence_message_id,
+            'p_has_verified_progress': bool(has_verified_progress),
+        })
+
+    def resolve_admin_reup(self, request_id: int, admin_id: int,
+                           approve: bool) -> Dict[str, Any]:
+        """Consume a pending_admin top-up exactly once (approve or reject).
+
+        Admission path: gated. The guild is resolved by reading the request row
+        first, since the RPC is keyed on the request alone.
+        """
+        request = self.get_compute_reup_request(request_id)
+        if not request:
+            return {'ok': False, 'error': 'request_not_found'}
+        if not self._gate_check(request.get('guild_id')):
+            return {'ok': False, 'error': 'guild_not_writable'}
+        return self._compute_rpc('resolve_admin_reup', {
+            'p_request_id': request_id,
+            'p_admin_id': admin_id,
+            'p_approve': bool(approve),
+        })
+
+    def record_treasury_conversion(self, guild_id: int, sol_tx_sig: str, sol_amount: float,
+                                   usd_micros: int, admin_id: int) -> Dict[str, Any]:
+        """Record an on-chain SOL -> compute-pool conversion (idempotent).
+
+        Admission path: gated, because it grows the spendable pool.
+        """
+        if not self._gate_check(guild_id):
+            return {'ok': False, 'error': 'guild_not_writable'}
+        return self._compute_rpc('record_treasury_conversion', {
+            'p_guild_id': guild_id,
+            'p_sol_tx_sig': sol_tx_sig,
+            'p_sol_amount': self._compute_float(sol_amount),
+            'p_usd_micros': self._compute_int(usd_micros),
+            'p_admin_id': admin_id,
+        })
+
+    def seed_pilot_appropriation(self, guild_id: int, appropriation_key: str,
+                                 allocatable_usd_micros: int, note: Optional[str],
+                                 admin_id: int) -> Dict[str, Any]:
+        """Fund the pool from the pilot appropriation, exactly once per key.
+
+        Admission path: gated, because it grows the spendable pool.
+        """
+        if not self._gate_check(guild_id):
+            return {'ok': False, 'error': 'guild_not_writable'}
+        return self._compute_rpc('seed_pilot_appropriation', {
+            'p_guild_id': guild_id,
+            'p_appropriation_key': appropriation_key,
+            'p_allocatable_usd_micros': self._compute_int(allocatable_usd_micros),
+            'p_note': note,
+            'p_admin_id': admin_id,
+        })
+
+    def record_org_overhead(self, guild_id: int, idempotency_key: str, usd_micros: int,
+                            category: Optional[str], note: Optional[str],
+                            admin_id: int) -> Dict[str, Any]:
+        """Record organisation overhead against the pool, exactly once per key.
+
+        Admission path: gated, because it shrinks the spendable pool. The SQL
+        layer moves the append-only ledger row and the pool column together,
+        so allocation and reservation agree on the same overhead.
+        """
+        if not self._gate_check(guild_id):
+            return {'ok': False, 'error': 'guild_not_writable'}
+        return self._compute_rpc('record_org_overhead', {
+            'p_guild_id': guild_id,
+            'p_idempotency_key': idempotency_key,
+            'p_usd_micros': self._compute_int(usd_micros),
+            'p_category': category,
+            'p_note': note,
+            'p_admin_id': admin_id,
+        })
+
+    def set_compute_admissions_paused(self, guild_id: int, paused: bool,
+                                      reason: Optional[str] = None,
+                                      admin_id: Optional[int] = None) -> Dict[str, Any]:
+        """Flip the pool's admissions kill-switch.
+
+        Emergency control, so never gated on the caller's side: the SQL layer
+        still refuses a guild that is itself disabled.
+        """
+        return self._compute_rpc('set_compute_admissions_paused', {
+            'p_guild_id': guild_id,
+            'p_paused': bool(paused),
+            'p_reason': reason,
+            'p_admin_id': admin_id,
+        })
+
+    # ---- Session-lifecycle RPCs (never gated: they belong to a live machine) ----
+
+    def bind_compute_sandbox(self, session_id: int, modal_sandbox_id: str) -> Dict[str, Any]:
+        """Bind a Modal sandbox id to a provisioning session (pre-readiness)."""
+        return self._compute_rpc('bind_compute_sandbox', {
+            'p_session_id': session_id,
+            'p_modal_sandbox_id': modal_sandbox_id,
+        })
+
+    def activate_compute_session(self, session_id: int, ssh_host: str, ssh_port: int,
+                                 ssh_pubkey_fingerprint: str, host_key_fingerprint: str,
+                                 started_at=None,
+                                 hard_deadline_at=None) -> Dict[str, Any]:
+        """Transition provisioning -> running with the connected SSH details."""
+        return self._compute_rpc('activate_compute_session', {
+            'p_session_id': session_id,
+            'p_ssh_host': ssh_host,
+            'p_ssh_port': self._compute_int(ssh_port),
+            'p_ssh_pubkey_fp': ssh_pubkey_fingerprint,
+            'p_host_key_fp': host_key_fingerprint,
+            'p_started_at': self._compute_timestamp(started_at),
+            'p_hard_deadline_at': self._compute_timestamp(hard_deadline_at),
+        })
+
+    def fail_compute_session(self, session_id: int, reason: str) -> Dict[str, Any]:
+        """Terminal path for a never-started provisioning failure."""
+        return self._compute_rpc('fail_compute_session', {
+            'p_session_id': session_id,
+            'p_reason': reason,
+        })
+
+    def meter_compute_session(self, session_id: int, now=None) -> Dict[str, Any]:
+        """Meter a session and report remaining budget plus due warnings.
+
+        Report-only: the caller marks warnings sent only after Discord delivery.
+        """
+        return self._compute_rpc('meter_compute_session', {
+            'p_session_id': session_id,
+            'p_now': self._compute_timestamp(now),
+        })
+
+    def mark_session_warning_sent(self, session_id: int, kind: str,
+                                  sent_at=None) -> Dict[str, Any]:
+        """Record that a '3h'/'1h'/'23h'/'idle' warning was delivered."""
+        return self._compute_rpc('mark_session_warning_sent', {
+            'p_session_id': session_id,
+            'p_kind': kind,
+            'p_sent_at': self._compute_timestamp(sent_at),
+        })
+
+    def finalize_compute_session(self, session_id: int, ended_at=None,
+                                 termination_reason: Optional[str] = None) -> Dict[str, Any]:
+        """Idempotent final settlement: bills, refunds over-charge, terminates."""
+        return self._compute_rpc('finalize_compute_session', {
+            'p_session_id': session_id,
+            'p_ended_at': self._compute_timestamp(ended_at),
+            'p_termination_reason': termination_reason,
+        })
+
+    # ---- Account rows ----
+
+    def get_compute_account(self, guild_id: int,
+                           discord_user_id: int) -> Optional[Dict]:
+        """Return the per-user compute account row, or None."""
+        query = self._compute_select('compute_accounts')
+        if query is None:
+            return None
+        try:
+            result = (
+                query
+                .eq('guild_id', guild_id)
+                .eq('discord_user_id', discord_user_id)
+                .limit(1)
+                .execute()
+            )
+            return self._compute_first_row(result)
+        except Exception as e:
+            logger.error(f"Error fetching compute account for {discord_user_id}: {e}", exc_info=True)
+            return None
+
+    def upsert_compute_account_ssh_key(self, guild_id: int, discord_user_id: int,
+                                      ssh_public_key: str) -> Optional[Dict]:
+        """Store the artist's public SSH key, creating the account row if needed.
+
+        Returns the persisted row, or None when the guild is not writable or the
+        write failed.
+        """
+        if not self._gate_check(guild_id):
+            return None
+        client = self._compute_client()
+        if client is None:
+            return None
+        now = datetime.now(timezone.utc).isoformat()
+        try:
+            result = (
+                client.table('compute_accounts')
+                .upsert({
+                    'guild_id': guild_id,
+                    'discord_user_id': discord_user_id,
+                    'modal_volume_name': f'artcompute-g{guild_id}-u{discord_user_id}',
+                    'ssh_public_key': ssh_public_key,
+                    'updated_at': now,
+                }, on_conflict='guild_id,discord_user_id')
+                .execute()
+            )
+            return self._compute_first_row(result)
+        except Exception as e:
+            logger.error(f"Error storing compute SSH key for {discord_user_id}: {e}", exc_info=True)
+            return None
+
+    def ban_compute_account(self, guild_id: int, discord_user_id: int,
+                            reason: Optional[str] = None) -> Optional[Dict]:
+        """Ban compute access for a user. Ungated: this is an abuse response.
+
+        Returns the updated row, or None when no account row exists.
+        """
+        client = self._compute_client()
+        if client is None:
+            return None
+        now = datetime.now(timezone.utc).isoformat()
+        try:
+            result = (
+                client.table('compute_accounts')
+                .update({'banned_at': now, 'ban_reason': reason, 'updated_at': now})
+                .eq('guild_id', guild_id)
+                .eq('discord_user_id', discord_user_id)
+                .execute()
+            )
+            return self._compute_first_row(result)
+        except Exception as e:
+            logger.error(f"Error banning compute account for {discord_user_id}: {e}", exc_info=True)
+            return None
+
+    # ---- Grant rows ----
+
+    def get_active_modal_grants_for_user(self, guild_id: int,
+                                        discord_user_id: int) -> List[Dict]:
+        """Modal compute grants for a user that can still be drawn on."""
+        query = self._compute_select('grant_applications')
+        if query is None:
+            return []
+        try:
+            result = (
+                query
+                .eq('guild_id', guild_id)
+                .eq('applicant_id', discord_user_id)
+                .eq('grant_mode', 'modal_compute')
+                .in_('status', ['active', 'depleted'])
+                .order('created_at', desc=True)
+                .execute()
+            )
+            return self._compute_rows(result)
+        except Exception as e:
+            logger.error(f"Error fetching modal grants for {discord_user_id}: {e}", exc_info=True)
+            return []
+
+    def get_modal_grant_by_thread(self, guild_id: int, thread_id: int) -> Optional[Dict]:
+        """Return the grant row for a thread, whatever lane it is in.
+
+        Mirrors the RPCs' own lookup: callers that require the compute lane
+        check ``grant_mode == 'modal_compute'`` on the returned row.
+        """
+        query = self._compute_select('grant_applications')
+        if query is None:
+            return None
+        try:
+            result = (
+                query
+                .eq('guild_id', guild_id)
+                .eq('thread_id', thread_id)
+                .limit(1)
+                .execute()
+            )
+            return self._compute_first_row(result)
+        except Exception as e:
+            logger.error(f"Error fetching modal grant for thread {thread_id}: {e}", exc_info=True)
+            return None
+
+    # ---- Session rows ----
+
+    def get_active_compute_session_for_user(self, guild_id: int,
+                                           discord_user_id: int) -> Optional[Dict]:
+        """Return the user's live machine, if any (one per user per guild)."""
+        query = self._compute_select('compute_sessions')
+        if query is None:
+            return None
+        try:
+            result = (
+                query
+                .eq('guild_id', guild_id)
+                .eq('discord_user_id', discord_user_id)
+                .in_('state', list(self._COMPUTE_OPEN_STATES))
+                .order('created_at', desc=True)
+                .limit(1)
+                .execute()
+            )
+            return self._compute_first_row(result)
+        except Exception as e:
+            logger.error(f"Error fetching active compute session for {discord_user_id}: {e}", exc_info=True)
+            return None
+
+    def get_compute_session_by_id(self, session_id: int) -> Optional[Dict]:
+        """Return a compute session by primary key."""
+        query = self._compute_select('compute_sessions')
+        if query is None:
+            return None
+        try:
+            return self._compute_first_row(query.eq('id', session_id).limit(1).execute())
+        except Exception as e:
+            logger.error(f"Error fetching compute session {session_id}: {e}", exc_info=True)
+            return None
+
+    def get_compute_session_by_uuid(self, session_uuid: str) -> Optional[Dict]:
+        """Return a compute session by its stable uuid (survives restarts)."""
+        query = self._compute_select('compute_sessions')
+        if query is None:
+            return None
+        try:
+            return self._compute_first_row(query.eq('session_uuid', session_uuid).limit(1).execute())
+        except Exception as e:
+            logger.error(f"Error fetching compute session {session_uuid}: {e}", exc_info=True)
+            return None
+
+    def get_compute_session_by_sandbox_id(self, modal_sandbox_id: str) -> Optional[Dict]:
+        """Return a compute session by its bound Modal sandbox id."""
+        query = self._compute_select('compute_sessions')
+        if query is None:
+            return None
+        try:
+            return self._compute_first_row(
+                query.eq('modal_sandbox_id', modal_sandbox_id).limit(1).execute()
+            )
+        except Exception as e:
+            logger.error(f"Error fetching compute session for sandbox {modal_sandbox_id}: {e}", exc_info=True)
+            return None
+
+    def list_open_compute_sessions(self, guild_id: Optional[int] = None,
+                                   raise_on_error: bool = False) -> List[Dict]:
+        """Every machine still on the clock (provisioning/running/stopping).
+
+        With ``raise_on_error=True`` a failed read raises instead of returning
+        ``[]``, so a caller that reads an empty list as "nothing is running"
+        (the orphan sweep) can never mistake a database outage for an empty
+        fleet and terminate live machines.
+        """
+        query = self._compute_select('compute_sessions')
+        if query is None:
+            if raise_on_error:
+                raise RuntimeError("compute session store is not configured")
+            return []
+        try:
+            query = query.in_('state', list(self._COMPUTE_OPEN_STATES))
+            if guild_id:
+                query = query.eq('guild_id', guild_id)
+            return self._compute_rows(query.order('created_at', desc=True).execute())
+        except Exception as e:
+            logger.error(f"Error listing open compute sessions: {e}", exc_info=True)
+            if raise_on_error:
+                raise RuntimeError(f"could not list open compute sessions: {e}") from e
+            return []
+
+    def update_compute_session_idle_since(self, session_id: int,
+                                         idle_since=None) -> bool:
+        """Persist (or clear, with None) a session's idle watermark.
+
+        Ungated: idle tracking belongs to metering, which never stops.
+        """
+        client = self._compute_client()
+        if client is None:
+            return False
+        try:
+            result = (
+                client.table('compute_sessions')
+                .update({
+                    'idle_since_at': self._compute_timestamp(idle_since),
+                    'updated_at': datetime.now(timezone.utc).isoformat(),
+                })
+                .eq('id', session_id)
+                .execute()
+            )
+            return bool(self._compute_rows(result))
+        except Exception as e:
+            logger.error(f"Error updating idle watermark for session {session_id}: {e}", exc_info=True)
+            return False
+
+    # ---- Pool and re-up rows ----
+
+    def get_compute_pool_state(self, guild_id: int) -> Optional[Dict]:
+        """Return the guild's compute pool row (treasury, reservations)."""
+        query = self._compute_select('compute_pool_state')
+        if query is None:
+            return None
+        try:
+            return self._compute_first_row(query.eq('guild_id', guild_id).limit(1).execute())
+        except Exception as e:
+            logger.error(f"Error fetching compute pool state for guild {guild_id}: {e}", exc_info=True)
+            return None
+
+    def get_compute_reup_request(self, request_id: int) -> Optional[Dict]:
+        """Return one compute re-up request row by id."""
+        query = self._compute_select('compute_reup_requests')
+        if query is None:
+            return None
+        try:
+            return self._compute_first_row(query.eq('id', request_id).limit(1).execute())
+        except Exception as e:
+            logger.error(f"Error fetching compute reup request {request_id}: {e}", exc_info=True)
+            return None
+
+    def get_latest_verified_delivery_update(self, guild_id: int, thread_id: int,
+                                           applicant_id: int) -> Optional[Dict]:
+        """Latest unredeemed delivery update that proves verified progress.
+
+        A candidate is a ``grant_delivery_updates`` row the applicant filed in
+        this thread that has been assessed, whose assessment classifies it as
+        ``progress`` or ``completed`` with ``recipient_reported`` /
+        ``evidence_supported`` verification, and whose message id has not
+        already funded a re-up (``uq_compute_reup_evidence_once``).
+        """
+        query = self._compute_select('grant_delivery_updates')
+        if query is None:
+            return None
+        try:
+            result = (
+                query
+                .eq('guild_id', guild_id)
+                .eq('thread_id', thread_id)
+                .eq('applicant_id', applicant_id)
+                .in_('state', list(self._COMPUTE_DELIVERY_STATES))
+                .order('created_at', desc=True)
+                .limit(50)
+                .execute()
+            )
+            candidates = []
+            for row in self._compute_rows(result):
+                assessment = row.get('assessment') or {}
+                if not isinstance(assessment, dict):
+                    continue
+                if assessment.get('classification') not in self._COMPUTE_VERIFIED_CLASSIFICATIONS:
+                    continue
+                if assessment.get('verification') not in self._COMPUTE_VERIFIED_VERIFICATIONS:
+                    continue
+                candidates.append(row)
+            if not candidates:
+                return None
+            redeemed = self._redeemed_evidence_message_ids(
+                guild_id, [row.get('message_id') for row in candidates]
+            )
+            for row in candidates:
+                if row.get('message_id') not in redeemed:
+                    return row
+            return None
+        except Exception as e:
+            logger.error(f"Error fetching verified delivery update for thread {thread_id}: {e}", exc_info=True)
+            return None
+
+    def _redeemed_evidence_message_ids(self, guild_id: int,
+                                      message_ids: Sequence[Optional[int]]) -> Set[int]:
+        """Evidence message ids that already funded a re-up in this guild."""
+        ids = [int(mid) for mid in message_ids if mid is not None]
+        if not ids:
+            return set()
+        query = self._compute_select('compute_reup_requests', 'evidence_message_id')
+        if query is None:
+            return set()
+        try:
+            result = (
+                query
+                .eq('guild_id', guild_id)
+                .in_('evidence_message_id', ids)
+                .in_('state', list(self._COMPUTE_REDEEMED_REUP_STATES))
+                .execute()
+            )
+            return {
+                int(row['evidence_message_id'])
+                for row in self._compute_rows(result)
+                if row.get('evidence_message_id') is not None
+            }
+        except Exception as e:
+            logger.error(f"Error fetching redeemed evidence ids for guild {guild_id}: {e}", exc_info=True)
+            return set()
+
+    def list_compute_sessions_by_states(self, states: Sequence[str],
+                                       guild_id: Optional[int] = None,
+                                       bound_only: bool = False,
+                                       raise_on_error: bool = False) -> List[Dict]:
+        """Sessions in any of ``states``, newest first.
+
+        ``bound_only`` keeps the rows that already carry a Modal sandbox id —
+        what an orphan sweep needs, since an unbound row has no sandbox to
+        reconcile against the provider.
+
+        With ``raise_on_error=True`` a failed read raises instead of returning
+        ``[]``, so a caller can tell "no rows" apart from "database down".
+        """
+        if not states:
+            return []
+        query = self._compute_select('compute_sessions')
+        if query is None:
+            if raise_on_error:
+                raise RuntimeError("compute session store is not configured")
+            return []
+        try:
+            query = query.in_('state', list(states))
+            if guild_id:
+                query = query.eq('guild_id', guild_id)
+            if bound_only:
+                query = query.not_.is_('modal_sandbox_id', 'null')
+            return self._compute_rows(query.order('created_at', desc=True).execute())
+        except Exception as e:
+            logger.error(f"Error listing compute sessions for states {states}: {e}", exc_info=True)
+            if raise_on_error:
+                raise RuntimeError(
+                    f"could not list compute sessions for states {states}: {e}"
+                ) from e
+            return []
+
+    def sum_compute_debits_usd_micros(self, since, until,
+                                     guild_id: Optional[int] = None) -> int:
+        """Sum ``session_debit`` ledger rows in ``[since, until)``, in micro-USD.
+
+        Raw debits only: ``reconciliation_adj`` refunds are NOT netted out, so
+        this is a provider-versus-ledger reconciliation figure — never a
+        spending balance (the daily-cap equation in the RPCs does that netting
+        itself). Rows are paged so a busy window cannot be silently truncated;
+        any read failure yields 0.
+        """
+        client = self._compute_client()
+        if client is None:
+            return 0
+        since_iso = self._compute_timestamp(since)
+        until_iso = self._compute_timestamp(until)
+        total = 0
+        offset = 0
+        try:
+            while True:
+                query = (
+                    client.table('compute_ledger')
+                    .select('amount_usd_micros')
+                    .eq('entry_type', 'session_debit')
+                    .gte('created_at', since_iso)
+                    .lt('created_at', until_iso)
+                )
+                if guild_id:
+                    query = query.eq('guild_id', guild_id)
+                rows = self._compute_rows(
+                    query
+                    .order('id')
+                    .range(offset, offset + self._COMPUTE_LEDGER_PAGE - 1)
+                    .execute()
+                )
+                for row in rows:
+                    amount = row.get('amount_usd_micros')
+                    if amount is not None:
+                        total += int(amount)
+                if len(rows) < self._COMPUTE_LEDGER_PAGE:
+                    break
+                offset += self._COMPUTE_LEDGER_PAGE
+        except Exception as e:
+            logger.error(f"Error summing compute debits since {since_iso}: {e}", exc_info=True)
+            return 0
+        return total
+
     def get_messages_in_range(self, start_date: datetime, end_date: datetime,
                              channel_id: Optional[int] = None,
                              guild_id: Optional[int] = None) -> List[Dict]:

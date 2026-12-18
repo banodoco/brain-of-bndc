@@ -13,6 +13,12 @@ from dotenv import load_dotenv
 
 from src.common.llm.routing import make_client, route
 from .tools import TOOLS, execute_tool
+from src.features.compute.tools_compute import (
+    COMPUTE_TOOL_NAMES,
+    compute_tools_for_turn,
+    execute_compute_tool,
+    strip_forged_identity_args,
+)
 
 # Tools that already post user-visible output directly to a Discord channel.
 # When any of these are invoked during a turn, the chat-text reply is suppressed
@@ -77,6 +83,22 @@ def _render_prompt_template(template: str, **values: Any) -> str:
     for key, value in values.items():
         rendered = rendered.replace(f"{{{key}}}", str(value))
     return rendered
+
+
+def _as_trusted_int(channel_context: Optional[Dict[str, Any]], key: str) -> Optional[int]:
+    """Read a Discord id out of the trusted channel context (never a tool input)."""
+    if not channel_context:
+        return None
+    try:
+        value = channel_context.get(key)
+    except AttributeError:
+        return None
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _milestone_confirmation(actions: List[Dict[str, Any]]) -> Optional[str]:
@@ -619,6 +641,22 @@ class AdminChatAgent:
                 if t.get("name") in support_allowed
             ] + list(TOOLS_SUPPORT) + list(COMFY_TOOLS)
 
+        # ── compute-grant allowlist ───────────────────────────────────
+        # Any grantee (not an admin) can talk to the bot about their machine, so
+        # the turn is executor-scoped: reply/end_turn plus the compute tools
+        # only. Identity is never taken from the model — execute_compute_tool
+        # strips any forged user/guild/thread/session id and uses the trusted
+        # requester instead. A DM turn cannot request a re-up (that has to be a
+        # public forum thread), which is enforced both here and in the executor.
+        if channel_context and channel_context.get('compute_turn'):
+            is_dm_turn = channel_context.get('source') == 'dm'
+            compute_allowed = {"reply", "end_turn"}
+            compute_schemas = compute_tools_for_turn(is_dm=is_dm_turn)
+            available_tools = [
+                t for t in TOOLS
+                if t.get("name") in compute_allowed
+            ] + compute_schemas
+
         # Server-side enforcement: every tool call is checked against this
         # set regardless of what the LLM requested.
         allowed_tool_names = {tool["name"] for tool in available_tools}
@@ -829,22 +867,55 @@ class AdminChatAgent:
                         if tool_input is tool_use.input:
                             tool_input = dict(tool_input)
                         tool_input['guild_id'] = int(channel_context['guild_id'])
-                    result = await execute_tool(
-                        tool_name=tool_name,
-                        tool_input=tool_input,
-                        bot=self.bot,
-                        db_handler=self.db_handler,
-                        sharer=self.sharer,
-                        allowed_tools=allowed_tool_names,
-                        requester_id=requester_id,
-                        trusted_guild_id=int(channel_context['guild_id']) if channel_context and channel_context.get('guild_id') else None,
-                        dm_channel_id=dm_channel_id,
-                    )
+                    # Compute tools only exist in a compute turn. Outside one they
+                    # fall through to the normal dispatcher, which rejects them as
+                    # unknown — a compute tool can never be reached from a turn
+                    # whose allowlist did not include it.
+                    is_compute_tool_call = bool(
+                        channel_context and channel_context.get('compute_turn')
+                    ) and tool_name in COMPUTE_TOOL_NAMES
+                    if is_compute_tool_call:
+                        # Compute tools are executor-scoped. Identity comes only
+                        # from the trusted channel context — execute_compute_tool
+                        # strips any user/guild/thread/session id the model sent
+                        # — and the SSH handoff goes straight to the DM sender,
+                        # so private keys never enter this conversation.
+                        result = await execute_compute_tool(
+                            tool_name,
+                            tool_input,
+                            service=channel_context.get('compute_service') if channel_context else None,
+                            bot=self.bot,
+                            requester_id=requester_id,
+                            trusted_guild_id=_as_trusted_int(channel_context, 'guild_id'),
+                            trusted_grant_thread_id=_as_trusted_int(channel_context, 'grant_thread_id'),
+                            trusted_message_id=_as_trusted_int(channel_context, 'message_id'),
+                            is_dm=bool(channel_context and channel_context.get('source') == 'dm'),
+                            dm_deliver_cb=channel_context.get('dm_deliver_cb') if channel_context else None,
+                            can_dm=bool(channel_context.get('can_dm', True)) if channel_context else True,
+                        )
+                    else:
+                        result = await execute_tool(
+                            tool_name=tool_name,
+                            tool_input=tool_input,
+                            bot=self.bot,
+                            db_handler=self.db_handler,
+                            sharer=self.sharer,
+                            allowed_tools=allowed_tool_names,
+                            requester_id=requester_id,
+                            trusted_guild_id=int(channel_context['guild_id']) if channel_context and channel_context.get('guild_id') else None,
+                            dm_channel_id=dm_channel_id,
+                        )
                     
                     # Track action
                     actions.append({
                         "tool": tool_name,
-                        "input": tool_input,
+                        # Compute turns record exactly the arguments the executor
+                        # saw, so a forged identity never reaches the audit log.
+                        "input": (
+                            strip_forged_identity_args(tool_input)
+                            if is_compute_tool_call
+                            else tool_input
+                        ),
                         "result": result
                     })
 
