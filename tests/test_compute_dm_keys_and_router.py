@@ -34,6 +34,7 @@ from unittest.mock import AsyncMock, MagicMock
 import discord
 import pytest
 
+from src.features.compute import catalog
 from src.features.compute import dm as compute_dm
 from src.features.compute import views as compute_views
 from src.features.compute.dm import (
@@ -997,11 +998,15 @@ def test_deterministic_dm_commands_never_call_the_llm(content, expected_call):
 def test_start_command_with_unknown_gpu_asks_for_a_choice_without_starting():
     cog, service, agent_lookups = _compute_cog([ACTIVE_GRANT])
     message = _dm_message("start potato", author_id=GRANTEE_ID)
-
     assert asyncio.run(cog.handle_grantee_dm(message)) is True
     assert service.calls == []
     assert agent_lookups == []
-    assert "L40S" in message.channel.send.await_args.args[0]
+    # The rejection lists the whole catalog so the artist can pick a real SKU.
+    reply = message.channel.send.await_args.args[0]
+    for spec in catalog.list_enabled_gpus():
+        if spec.is_rescue:
+            continue
+        assert spec.key in reply
 
 
 @pytest.mark.parametrize(
@@ -1010,16 +1015,33 @@ def test_start_command_with_unknown_gpu_asks_for_a_choice_without_starting():
         ("L40S", "L40S"),
         ("l40s", "L40S"),
         ("l40", "L40S"),
+        ("t4", "T4"),
+        ("T4", "T4"),
+        ("l4", "L4"),
+        ("a10", "A10"),
+        ("a10g", "A10"),
         ("a100", "A100_80GB"),
         ("A100", "A100_80GB"),
         ("a100-80gb", "A100_80GB"),
         ("a100_80gb", "A100_80GB"),
         ("a100 80gb", "A100_80GB"),
         ("A100-80GB", "A100_80GB"),
+        ("a100-40", "A100_40GB"),
+        ("a100 40gb", "A100_40GB"),
+        ("a100_40gb", "A100_40GB"),
+        ("rtx6000", "RTX_PRO_6000"),
+        ("rtx pro 6000", "RTX_PRO_6000"),
+        ("pro 6000", "RTX_PRO_6000"),
+        ("rtx-pro-6000", "RTX_PRO_6000"),
         ("h100", "H100"),
         ("H100", "H100"),
         ("h100-80gb", "H100"),
         ("h100_80gb", "H100"),
+        ("h100 sxm", "H100"),
+        ("h200", "H200"),
+        ("h200-141gb", "H200"),
+        ("b200", "B200"),
+        ("b200 192gb", "B200"),
     ],
 )
 def test_canonical_gpu_key_accepts_the_spellings_artists_actually_type(typed, expected):
@@ -1035,6 +1057,20 @@ def test_canonical_gpu_key_never_invents_a_sku(typed):
     assert _canonical_gpu_key(typed) is None
 
 
+def test_catalog_resolve_gpu_key_is_the_single_source_of_truth():
+    from src.features.compute import catalog
+
+    for spec in catalog.list_enabled_gpus():
+        if spec.is_rescue:
+            continue
+        assert catalog.resolve_gpu_key(spec.key) == spec.key
+        assert catalog.resolve_gpu_key(spec.key.lower()) == spec.key
+    # The raw Modal names resolve to their catalog keys too.
+    assert catalog.resolve_gpu_key("A100-40GB") == "A100_40GB"
+    assert catalog.resolve_gpu_key("RTX-PRO-6000") == "RTX_PRO_6000"
+    assert catalog.resolve_gpu_key("RESCUE_CPU") is None
+
+
 def test_start_accepts_a_friendly_gpu_spelling_without_asking_again():
     cog, service, agent_lookups = _compute_cog([ACTIVE_GRANT])
     message = _dm_message("start a100", author_id=GRANTEE_ID)
@@ -1042,6 +1078,41 @@ def test_start_accepts_a_friendly_gpu_spelling_without_asking_again():
     assert asyncio.run(cog.handle_grantee_dm(message)) is True
     assert service.calls == [("start", GUILD_ID, 5, GRANTEE_ID, "A100_80GB")]
     assert agent_lookups == []
+
+
+@pytest.mark.parametrize(
+    "content,expected_key",
+    [
+        ("start b200", "B200"),
+        ("start rtx6000", "RTX_PRO_6000"),
+        ("start h200", "H200"),
+        ("start t4", "T4"),
+        ("start l4", "L4"),
+        ("start a10", "A10"),
+        ("start a100-40", "A100_40GB"),
+        ("start a100 80gb", "A100_80GB"),
+        ("start rtx pro 6000", "RTX_PRO_6000"),
+        ("start h100 sxm", "H100"),
+        ("start gpu b200", "B200"),
+    ],
+)
+def test_dm_start_understands_every_gpu_and_friendly_alias(content, expected_key):
+    cog, service, agent_lookups = _compute_cog([ACTIVE_GRANT])
+    message = _dm_message(content, author_id=GRANTEE_ID)
+
+    assert asyncio.run(cog.handle_grantee_dm(message)) is True
+    assert service.calls == [("start", GUILD_ID, 5, GRANTEE_ID, expected_key)]
+    assert agent_lookups == []
+
+
+def test_dm_start_ignores_prose_that_only_looks_like_a_start_command():
+    """`start a fresh run` is a sentence, not a GPU: it reaches the agent."""
+    cog, service, agent_lookups = _compute_cog([ACTIVE_GRANT])
+    message = _dm_message("start a fresh training run", author_id=GRANTEE_ID)
+
+    assert asyncio.run(cog.handle_grantee_dm(message)) is True
+    assert service.calls == []
+    assert agent_lookups == [True]
 
 
 def test_bare_start_uses_the_grants_own_gpu():

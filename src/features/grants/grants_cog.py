@@ -203,10 +203,12 @@ def _hours_text(hours: float) -> str:
 
 
 def _gpu_hours_breakdown(credit_micros: int) -> str:
-    """``"10h on L40S, 7h on A100 80GB, 4.5h on H100"`` for a credit balance.
+    """``"30h on T4, 10h on L40S, 7h on A100 80GB, 4.5h on H100"``.
 
     The credit works on *any* launch GPU, so the approval spells out what it
-    buys on each rather than quoting one number the artist has to convert.
+    buys on every SKU in the catalog rather than quoting one number the artist
+    has to convert (``MODAL_GRANT_GPU_TYPES`` is derived from the catalog, so a
+    new GPU is quoted here the moment it ships).
     """
     parts = []
     for key in MODAL_GRANT_GPU_TYPES:

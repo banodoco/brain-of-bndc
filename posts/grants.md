@@ -21,13 +21,20 @@ Why Modal? Paying out in SOL was the bottleneck, so we moved the treasury into M
 
 ### Launch GPUs and rates
 
-Your credits are tracked in dollars of GPU time, and you can spend them on **any** launch GPU — mix and match per machine, stop and start as often as you like:
+Your credit is real GPU time, and it works on **any** of our ten launch GPUs — mix and match per machine, stop and start as often as you like. Name the one you want when you launch: `DM start <gpu>` (e.g. `start b200`, `start rtx6000`, `start t4`).
 
+- **T4 16GB** — $0.86/hr
+- **L4 24GB** — $1.06/hr
+- **A10 24GB** — $1.47/hr
 - **L40S 48GB** — $2.62/hr
+- **A100 40GB** — $2.82/hr
 - **A100 80GB** — $3.77/hr
+- **RTX Pro 6000 96GB** — $4.47/hr
 - **H100 80GB** — $5.81/hr
+- **H200 141GB** — $6.77/hr
+- **B200 192GB** — $9.71/hr
 
-These rates are all-in: GPU, vCPU/RAM, storage, and platform overhead are already included. Nothing is marked up on top, and unused credit stays yours. All three machine types run the same CUDA 12.8 image and mount the same `/workspace`.
+These rates are all-in: GPU, vCPU/RAM, storage, and platform overhead are already included. Nothing is marked up on top, and unused credit stays yours. Every machine runs the same CUDA 12.8 image and mounts the same `/workspace`, so you can start small and move up as your project grows.
 
 ### Talking to your machine
 

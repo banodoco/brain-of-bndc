@@ -102,7 +102,10 @@ COMPUTE_TOOLS: List[Dict[str, Any]] = [
             "gpu_type": {
                 "type": "string",
                 "enum": LAUNCH_GPU_TYPES,
-                "description": "Which GPU to run.",
+                "description": (
+                    "Which GPU to run. Shorthands are accepted too "
+                    "(e.g. `a100`, `rtx6000`, `h200`)."
+                ),
             },
             "grant_id": {
                 "type": "integer",
@@ -185,7 +188,10 @@ COMPUTE_TOOLS: List[Dict[str, Any]] = [
             "gpu_type": {
                 "type": "string",
                 "enum": LAUNCH_GPU_TYPES,
-                "description": "Optional; defaults to the grant's current GPU.",
+                "description": (
+                    "Optional; defaults to the grant's current GPU. "
+                    "Shorthands are accepted too (e.g. `a100`)."
+                ),
             },
         },
         ["hours"],
@@ -248,19 +254,22 @@ def _as_hours(value: Any) -> Optional[float]:
 
 def _gpu_arg(args: Mapping[str, Any], *, fallback: Optional[str] = None
              ) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
-    """Validate the ``gpu_type`` argument.
+    """Validate and canonicalise the ``gpu_type`` argument.
 
-    Returns ``(gpu_key, error)``. An absent value yields ``fallback``; an
-    unknown value is a refusal rather than a silent substitution.
+    Returns ``(gpu_key, error)``. An absent value yields ``fallback``; a value
+    the catalog does not recognise is a refusal rather than a silent
+    substitution. Friendly spellings (``a100``, ``rtx6000``, ``h200`` …) resolve
+    through :func:`catalog.resolve_gpu_key`, so the model, the DM fast-path and
+    the slash commands all land on the same SKU.
     """
     raw = args.get('gpu_type')
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return fallback, None
-    key = str(raw).strip()
-    if key not in LAUNCH_GPU_TYPES:
+    key = catalog.resolve_gpu_key(str(raw))
+    if key is None:
         return None, _error(
             'invalid_gpu',
-            f"Unknown GPU {key!r}. Choose one of: {', '.join(LAUNCH_GPU_TYPES)}.",
+            f"Unknown GPU {str(raw).strip()!r}. Choose one of: {', '.join(LAUNCH_GPU_TYPES)}.",
         )
     return key, None
 

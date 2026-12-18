@@ -93,8 +93,11 @@ def _find_migrations_dir() -> Path | None:
     here = Path(__file__).resolve()
     for root in here.parents:
         candidates.append(root / "supabase" / "migrations")
+        candidates.append(root / "banodoco-workspace" / "supabase" / "migrations")
+        candidates.append(root / "banodoco-workspace-direct-invite" / "supabase" / "migrations")
         candidates.append(root / "wt-banodoco-workspace" / "supabase" / "migrations")
     candidates.append(Path("/tmp/wt-banodoco-workspace/supabase/migrations"))
+    candidates.append(Path.home() / "Documents" / "banodoco-workspace-direct-invite" / "supabase" / "migrations")
     for cand in candidates:
         if all((cand / name).is_file() for name in MIGRATION_FILES):
             return cand
@@ -459,7 +462,8 @@ def _bootstrap_base_schema(conn) -> None:
 
 def apply_migrations(cluster: PgCluster, dbname: str, names=None) -> None:
     migrations_dir = _find_migrations_dir()
-    assert migrations_dir is not None, "compute migrations directory not found"
+    if migrations_dir is None:
+        pytest.skip("Sibling banodoco-workspace migrations directory not present")
     files = names if names is not None else MIGRATION_FILES
     file_args: list[str] = []
     for name in files:

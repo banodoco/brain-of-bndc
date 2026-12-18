@@ -1061,15 +1061,17 @@ def _assessment(**overrides):
     return base
 
 
-def test_modal_validation_accepts_catalog_gpus_and_bounds():
-    for gpu in ("L40S", "A100_80GB", "H100"):
+def test_modal_validation_accepts_every_catalog_gpu_and_bounds():
+    assert len(assessor.MODAL_GRANT_GPU_TYPES) == 10
+    for gpu in assessor.MODAL_GRANT_GPU_TYPES:
         assert assessor._validate(_assessment(gpu_type=gpu), first_grant=False, modal_mode=True) is None
     for hours in (10, 80):
         assert assessor._validate(_assessment(recommended_hours=hours), first_grant=False, modal_mode=True) is None
 
 
 def test_modal_validation_rejects_non_catalog_gpus():
-    for gpu in ("H100_80GB", "H200", "B200", "RTX4090", "", None):
+    # Display names, other cards and the not-yet-published B300 are all refused.
+    for gpu in ("H100_80GB", "A100-80GB", "RTX4090", "P100", "B300", "", None):
         err = assessor._validate(_assessment(gpu_type=gpu), first_grant=False, modal_mode=True)
         assert err is not None and "gpu_type" in err
 
@@ -1177,12 +1179,23 @@ def test_oversized_approval_is_escalated_to_needs_review_not_refused():
     assert "moderator" in assessment["response"]
 
 
+def _auto_approval_max_hours(gpu_type: str) -> int:
+    """Largest whole-hour grant on ``gpu_type`` that still fits the $75 ceiling."""
+    rate = catalog.get_gpu_spec(gpu_type).rate_usd_per_hour
+    return min(int(75.0 // rate), catalog.MAX_GRANT_HOURS)
+
+
 @pytest.mark.parametrize(
-    "gpu_type,hours",
-    [("H100", 12), ("A100_80GB", 19), ("L40S", 28)],
+    "gpu_type",
+    [
+        key
+        for key in assessor.MODAL_GRANT_GPU_TYPES
+        if _auto_approval_max_hours(key) >= catalog.MIN_GRANT_HOURS
+    ],
 )
-def test_auto_approval_clears_the_top_of_every_published_gpu_range(gpu_type, hours):
+def test_auto_approval_clears_the_top_of_every_published_gpu_range(gpu_type):
     """The pilot's promise: the quoted per-GPU maximum auto-approves cleanly."""
+    hours = _auto_approval_max_hours(gpu_type)
     assessment = _assessment(gpu_type=gpu_type, recommended_hours=hours)
 
     assert catalog.usd_micros_for_hours(gpu_type, hours) <= 75_000_000
@@ -1237,7 +1250,99 @@ def test_oversized_llm_approval_surfaces_as_needs_review_end_to_end(monkeypatch)
 def test_modal_prompt_quotes_the_pilot_sizing():
     prompt = assessor._build_system_prompt(modal_mode=True)
     assert "$75" in prompt
+    # Every catalog GPU is named, and the per-GPU auto-approval maxima are the
+    # real ones — 28h L40S, 19h A100_80GB, 12h H100, 80h T4 …
+    for key in assessor.MODAL_GRANT_GPU_TYPES:
+        assert key in prompt
     assert "28h L40S" in prompt and "19h A100_80GB" in prompt and "12h H100" in prompt
+    assert "80h T4" in prompt
+    # B200's cheapest grant ($97.13) is above the ceiling, so it is called out
+    # as admin-only rather than quoted with a range that can never auto-approve.
+    assert "a 10h grant is $97.13" in prompt
+
+
+def test_modal_grant_gpu_types_covers_the_whole_catalog():
+    """The assessor knows every launch GPU — and only the launch GPUs."""
+    assert assessor.MODAL_GRANT_GPU_TYPES == tuple(
+        spec.key for spec in catalog.list_enabled_gpus() if not spec.is_rescue
+    )
+    assert "RESCUE_CPU" not in assessor.MODAL_GRANT_GPU_TYPES
+    assert "T4" in assessor.MODAL_GRANT_GPU_TYPES
+    assert "B200" in assessor.MODAL_GRANT_GPU_TYPES
+
+
+@pytest.mark.parametrize(
+    "gpu_type,hours",
+    [("RTX_PRO_6000", 10), ("H200", 10), ("H100", 10), ("L40S", 10)],
+)
+def test_ten_hour_grants_on_mid_and_top_tier_gpus_auto_approve(gpu_type, hours):
+    """A 10h ask on a mid/top-tier GPU stays inside the $75 auto-approval cap."""
+    assessment = _assessment(gpu_type=gpu_type, recommended_hours=hours)
+
+    assert catalog.usd_micros_for_hours(gpu_type, hours) <= 75_000_000
+    assert assessor._validate(assessment, first_grant=False, modal_mode=True) is None
+    assert assessment["decision"] == "approved"
+
+
+def test_ten_hour_b200_escalates_to_a_human_but_is_not_refused():
+    """10h B200 = $97.13 > $75: legitimate, so it queues for admin approval."""
+    assessment = _assessment(gpu_type="B200", recommended_hours=10)
+    assert catalog.usd_micros_for_hours("B200", 10) == 97_128_000
+
+    assert assessor._validate(assessment, first_grant=False, modal_mode=True) is None
+    assert assessment["decision"] == "needs_review"
+    assert assessment["gpu_type"] == "B200"
+    assert assessment["recommended_hours"] == 10
+    assert "moderator" in assessment["response"]
+
+
+def test_catalog_resolve_gpu_key_maps_every_alias_family():
+    cases = {
+        "t4": "T4",
+        "T4": "T4",
+        "l4": "L4",
+        "a10": "A10",
+        "a10g": "A10",
+        "l40": "L40S",
+        "l40s": "L40S",
+        "a100-40": "A100_40GB",
+        "a100 40gb": "A100_40GB",
+        "a100_40gb": "A100_40GB",
+        "a100": "A100_80GB",
+        "a100 80": "A100_80GB",
+        "a100-80gb": "A100_80GB",
+        "rtx6000": "RTX_PRO_6000",
+        "pro 6000": "RTX_PRO_6000",
+        "rtx pro 6000": "RTX_PRO_6000",
+        "rtx-pro-6000": "RTX_PRO_6000",
+        "h100": "H100",
+        "h100-80gb": "H100",
+        "h100 sxm": "H100",
+        "h200": "H200",
+        "h200-141gb": "H200",
+        "b200": "B200",
+        "b200-192gb": "B200",
+    }
+    for raw, expected in cases.items():
+        assert catalog.resolve_gpu_key(raw) == expected
+    for raw in ("RESCUE_CPU", "potato", "P100", "", None):
+        assert catalog.resolve_gpu_key(raw) is None
+
+
+def test_tools_compute_enum_lists_every_gpu_and_accepts_aliases():
+    from src.features.compute import tools_compute
+
+    expected = [spec.key for spec in catalog.list_enabled_gpus() if not spec.is_rescue]
+    for name in ("start_machine", "request_reup"):
+        schema = next(t for t in tools_compute.COMPUTE_TOOLS if t["name"] == name)
+        enum = schema["input_schema"]["properties"]["gpu_type"]["enum"]
+        assert enum == expected
+        assert "RESCUE_CPU" not in enum
+
+    assert tools_compute._gpu_arg({"gpu_type": "rtx6000"}) == ("RTX_PRO_6000", None)
+    assert tools_compute._gpu_arg({"gpu_type": "b200"}) == ("B200", None)
+    key, err = tools_compute._gpu_arg({"gpu_type": "potato"})
+    assert key is None and err["error"] == "invalid_gpu"
 
 
 class _FakeApprovalThread:
