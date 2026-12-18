@@ -6145,6 +6145,33 @@ class DatabaseHandler:
             logger.error(f"Error fetching modal grant for thread {thread_id}: {e}", exc_info=True)
             return None
 
+    def get_latest_grant_for_user(self, guild_id: int,
+                                 discord_user_id: int) -> Optional[Dict]:
+        """Most recent grant application for a user, whatever lane it is in.
+
+        Unlike :meth:`get_active_modal_grants_for_user` this is not scoped to
+        the modal-compute lane or to live statuses: it is the conversational
+        fallback for a DM from someone who has applied before, so it must
+        still find ``reviewing`` / ``needs_info`` / ``completed`` rows and the
+        legacy SOL lane (``grant_mode == 'legacy_sol'``).
+        """
+        query = self._compute_select('grant_applications')
+        if query is None:
+            return None
+        try:
+            result = (
+                query
+                .eq('guild_id', guild_id)
+                .eq('applicant_id', discord_user_id)
+                .order('created_at', desc=True)
+                .limit(1)
+                .execute()
+            )
+            return self._compute_first_row(result)
+        except Exception as e:
+            logger.error(f"Error fetching latest grant for {discord_user_id}: {e}", exc_info=True)
+            return None
+
     # ---- Session rows ----
 
     def get_active_compute_session_for_user(self, guild_id: int,

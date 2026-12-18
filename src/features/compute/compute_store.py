@@ -205,6 +205,11 @@ class ComputeStoreProtocol(Protocol):
     ) -> Optional[Dict[str, Any]]:
         ...
 
+    async def get_latest_grant_for_user(
+        self, guild_id: int, discord_user_id: int
+    ) -> Optional[Dict[str, Any]]:
+        ...
+
     async def get_active_compute_session_for_user(
         self, guild_id: int, discord_user_id: int
     ) -> Optional[Dict[str, Any]]:
@@ -532,6 +537,12 @@ class ComputeStore:
     ) -> Optional[Dict[str, Any]]:
         """Return the grant row for a thread (check ``grant_mode`` yourself)."""
         return await self._run("get_modal_grant_by_thread", guild_id, thread_id)
+
+    async def get_latest_grant_for_user(
+        self, guild_id: int, discord_user_id: int
+    ) -> Optional[Dict[str, Any]]:
+        """Most recent grant application for a user, whatever lane it is in."""
+        return await self._run("get_latest_grant_for_user", guild_id, discord_user_id)
 
     # ---- session rows ----
 

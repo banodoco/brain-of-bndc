@@ -5,7 +5,7 @@ never decides money: every reservation, settlement, refusal and rotation goes
 through :class:`~src.features.compute.service.ComputeService`, and every
 delivery goes through :mod:`src.features.compute.dm`.
 
-It owns four things:
+It owns five things:
 
 1. **Persistent views.** ``register_compute_views`` is called once on startup so
    the approve/reject, credential-recovery and idle-stop buttons survive a
@@ -18,9 +18,17 @@ It owns four things:
 3. **A deterministic DM fast-path.** A grantee can type ``status``, ``balance``,
    ``stop``, ``kill``, ``rescue``, ``start [gpu]`` or ``set my ssh key <key>``
    and get an exact answer with no model in the loop. Anything else falls
-   through to the shared ``AdminChatAgent`` compute turn. Non-grantees are
-   ignored silently, so the DM surface never spams strangers.
-4. **Slash commands** (``/compute …`` plus four admin-only controls).
+   through to the shared ``AdminChatAgent`` compute turn. With no *live* grant,
+   the caller's most recent application is answered contextually; a stranger
+   with no grant at all — and the legacy SOL lane — are ignored silently, so the
+   DM surface never spams strangers.
+4. **Live state + isolated surfaces.** Every natural-language turn (DM or forum)
+   is prefixed with a compact ``[ArtCompute State — live from DB]`` block built
+   from current reads — never the system prompt, so the provider prefix cache is
+   preserved. Conversations are keyed by surface (a DM under ``-user_id``, each
+   forum thread under its thread id) so a public thread never reads a private
+   DM, and a cold forum turn is seeded once with the project brief.
+5. **Slash commands** (``/compute …`` plus four admin-only controls).
 
 SECURITY: SSH private keys are consumed exactly once from a
 ``StartMachineResult`` and only ever handed to :func:`dm.deliver_ssh_handoff`.
@@ -33,6 +41,8 @@ import asyncio
 import logging
 import os
 import re
+import sys
+from collections.abc import MutableMapping
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Tuple
 
 import discord
@@ -224,6 +234,113 @@ def _gpu_label(session: Mapping[str, Any]) -> str:
     if spec.is_rescue:
         return "CPU rescue"
     return f"{spec.modal_gpu} ({spec.vram_gb} GB)"
+
+
+# ---------------------------------------------------------------------------
+# Live state block (prepended to the turn's user message, never the system
+# prompt, so the static DeepSeek prefix stays cacheable)
+# ---------------------------------------------------------------------------
+
+#: Opens every compute turn's live-state block. Rendered from the database on
+#: each turn and prepended to the *user* message — never the system prompt —
+#: so mutable state never breaks the provider's prefix cache.
+STATE_PREFIX_HEADER = "[ArtCompute State — live from DB]"
+
+#: Delimits the injected context from the artist's own words.
+STATE_PREFIX_SEPARATOR = "---"
+
+#: Cold-start forum seeding bounds. The brief is clipped (never the whole
+#: application), and only a short tail of recent thread messages is replayed.
+_SEED_BRIEF_CHARS = 1000
+_SEED_HISTORY_LIMIT = 10
+_SEED_HISTORY_KEEP = 8
+_SEED_MESSAGE_CHARS = 400
+
+#: GPU buckets rendered on the balance line, in a fixed order.
+_BALANCE_GPU_BUCKETS: Tuple[Tuple[str, str], ...] = (
+    ("l40", "L40S"),
+    ("a100", "A100"),
+    ("h100", "H100"),
+)
+
+
+def _grant_title(grant: Mapping[str, Any]) -> str:
+    """Best-effort human title for a grant row.
+
+    ``grant_applications`` has no dedicated title column: the thread name is
+    the first line of ``thread_content`` (``**<name>**``). Fall back to the
+    GPU so the line is always populated.
+    """
+    title = str(grant.get("title") or "").strip()
+    if title:
+        return title
+    content = str(grant.get("thread_content") or "").strip()
+    if content:
+        first = content.splitlines()[0].strip().strip("*").strip()
+        if first:
+            return first[:120]
+    return str(grant.get("gpu_type") or "ArtCompute grant")
+
+
+def _usd_text(micros: object) -> str:
+    """Render micro-USD as ``$12.34``; ``None``/garbage reads as ``$0.00``."""
+    try:
+        return f"${int(micros or 0) / _MICROS_PER_USD:,.2f}"
+    except (TypeError, ValueError):
+        return "$0.00"
+
+
+def _hours_text(hours: object) -> str:
+    """Render an hours-of-runtime figure (``4.7h``), or ``n/a`` when unknown."""
+    try:
+        return f"{float(hours):.1f}h"
+    except (TypeError, ValueError):
+        return "n/a"
+
+
+def _gpu_hours(hours_by_gpu: Mapping[str, Any], token: str) -> str:
+    """Hours figure for the first catalog key whose name contains ``token``."""
+    needle = token.lower()
+    for key, value in hours_by_gpu.items():
+        if needle in str(key).lower():
+            return _hours_text(value)
+    return "n/a"
+
+
+def _conversation_registry(agent: Any) -> Optional[MutableMapping[Any, Any]]:
+    """The agent's in-memory conversation map, or ``None`` if unreadable.
+
+    ``AdminChatAgent`` keys the module-level ``_conversations`` dict by the
+    ``user_id`` it is handed. Reading it here (without importing agent internals
+    into the cog's API) lets the forum surface tell a cold start from a warm
+    one, so the project brief is seeded exactly once.
+    """
+    registry = getattr(agent, "_conversations", None)
+    if isinstance(registry, MutableMapping):
+        return registry
+    module = sys.modules.get(getattr(type(agent), "__module__", "") or "")
+    registry = getattr(module, "_conversations", None) if module is not None else None
+    return registry if isinstance(registry, MutableMapping) else None
+
+
+def _conversation_is_cold(agent: Any, key: int) -> bool:
+    """True when ``key`` has no warm conversation yet.
+
+    An unreadable registry is treated as warm, so a surface that cannot probe
+    the agent never re-injects the (large) cold-start seed on every turn.
+    """
+    registry = _conversation_registry(agent)
+    if registry is None:
+        return False
+    return key not in registry
+
+
+def _clip_seed_text(text: str) -> str:
+    """Collapse whitespace and clip a seeded message to a readable length."""
+    collapsed = " ".join(str(text or "").split())
+    if len(collapsed) <= _SEED_MESSAGE_CHARS:
+        return collapsed
+    return collapsed[:_SEED_MESSAGE_CHARS].rstrip() + "…"
 
 
 # ---------------------------------------------------------------------------
@@ -583,6 +700,15 @@ class DiscordComputeNotifier:
 
 class ComputeCog(commands.Cog):
     """Discord surface for ArtCompute Modal compute grants."""
+
+    #: Application statuses that mean "your thread is live — go read it".
+    _APPLICANT_OPEN_STATUSES = frozenset({"reviewing", "needs_info", "needs_review"})
+    #: Terminal application statuses: no active grant, so point back to the
+    #: intake channel rather than staying silent.
+    _APPLICANT_TERMINAL_STATUSES = frozenset({"completed", "rejected", "cancelled"})
+    #: Legacy SOL grant statuses. That lane keeps its own lifecycle and must
+    #: never be answered by the compute DM surface.
+    _LEGACY_SOL_STATUSES = frozenset({"awaiting_wallet", "payment_requested", "paid"})
 
     compute_group = app_commands.Group(
         name="compute",
@@ -1018,11 +1144,13 @@ class ComputeCog(commands.Cog):
         }
 
     async def handle_grantee_dm(self, message: discord.Message) -> bool:
-        """Route a grantee's DM: deterministic commands first, agent otherwise.
+        """Route a DM: deterministic commands first, agent otherwise.
 
-        Returns ``True`` when the message was handled, ``False`` when the author
-        has no Modal compute grant (silent — never spam a stranger). Callers
-        must treat ``False`` as "not mine" and fall through to their own logic.
+        Returns ``True`` when the message was handled. With no *live* Modal
+        grant a returning applicant still gets a contextual one-liner (their
+        open thread, or a pointer back to ``#art-compute``); a stranger with no
+        grant at all — and the legacy SOL lane — get silence and ``False``, so
+        callers can treat ``False`` as "not mine" and fall through.
         """
         if getattr(getattr(message, "author", None), "bot", False):
             return False
@@ -1044,7 +1172,11 @@ class ComputeCog(commands.Cog):
             )
             return False
         if not grants:
-            return False
+            # No live Modal grant. A returning applicant still deserves a crisp,
+            # contextual answer; a total stranger is met with total silence.
+            return await self._reply_to_applicant_without_grant(
+                message, guild_id, user_id
+            )
 
         content = str(getattr(message, "content", "") or "").strip()
         command, argument = _parse_dm_command(content)
@@ -1101,6 +1233,269 @@ class ComputeCog(commands.Cog):
         # Natural language → the shared admin-chat agent, serialized per user.
         return await self._dm_agent_turn(message, guild_id, user_id, grants)
 
+    # ------------------------------------------------- live state & surfaces
+
+    async def _latest_grant_for_user(
+        self, guild_id: int, user_id: int
+    ) -> Optional[Mapping[str, Any]]:
+        """The user's most recent application, whatever lane it is in."""
+        fetch = getattr(self.store, "get_latest_grant_for_user", None)
+        if callable(fetch):
+            try:
+                row = await fetch(int(guild_id), int(user_id))
+            except Exception:  # noqa: BLE001
+                self.log.warning(
+                    "ArtCompute: latest-grant lookup failed for %s", user_id,
+                    exc_info=True,
+                )
+                return None
+            return row if isinstance(row, Mapping) else None
+        # Store predates the helper: the grant-history read is ordered
+        # newest-first, so its head is the same row.
+        history = getattr(self.db_handler, "get_grant_history_for_applicant", None)
+        if not callable(history):
+            return None
+        try:
+            rows = await asyncio.to_thread(history, int(user_id), guild_id=int(guild_id))
+        except Exception:  # noqa: BLE001
+            self.log.warning(
+                "ArtCompute: grant-history lookup failed for %s", user_id,
+                exc_info=True,
+            )
+            return None
+        return rows[0] if rows else None
+
+    async def _reply_to_applicant_without_grant(
+        self, message: discord.Message, guild_id: int, user_id: int
+    ) -> bool:
+        """Answer a returning applicant who has no live Modal grant.
+
+        A stranger (no grant at all) gets total silence. An applicant whose
+        thread is still open gets a one-line pointer to it; a finished
+        applicant is pointed back at the intake channel. The legacy SOL lane is
+        left entirely alone.
+        """
+        grant = await self._latest_grant_for_user(guild_id, user_id)
+        if not isinstance(grant, Mapping):
+            return False
+        status = str(grant.get("status") or "").strip().lower()
+        mode = str(grant.get("grant_mode") or "").strip().lower()
+        if mode == "legacy_sol" or status in self._LEGACY_SOL_STATUSES:
+            # Legacy SOL grants keep their own lifecycle; never answer them here.
+            return False
+
+        thread_id = grant.get("thread_id")
+        url: Optional[str] = None
+        if thread_id is not None:
+            try:
+                url = f"https://discord.com/channels/{int(guild_id)}/{int(thread_id)}"
+            except (TypeError, ValueError):
+                url = None
+
+        if status in self._APPLICANT_OPEN_STATUSES:
+            tail = f" — follow it here: {url}" if url else ""
+            await self._post_channel(
+                message.channel,
+                f"Your ArtCompute application is `{status}` — an admin will reply "
+                f"in your thread{tail}.",
+            )
+            return True
+        if status in self._APPLICANT_TERMINAL_STATUSES:
+            await self._post_channel(
+                message.channel,
+                "You don't have an active Modal compute grant right now — head to "
+                "**#art-compute** to apply again.",
+            )
+            return True
+        return False
+
+    async def _state_grant(
+        self,
+        guild_id: Optional[int],
+        user_id: int,
+        grants: Optional[List[Mapping[str, Any]]],
+        grant_thread_id: Optional[int],
+    ) -> Optional[Mapping[str, Any]]:
+        """The one grant row this turn is about, or ``None``."""
+        if grants:
+            return self._select_grant(list(grants), prefer_active=True) or list(grants)[0]
+        if self.store is None or grant_thread_id is None or guild_id is None:
+            return None
+        try:
+            return await self.store.get_modal_grant_by_thread(
+                int(guild_id), int(grant_thread_id)
+            )
+        except Exception:  # noqa: BLE001
+            self.log.warning("ArtCompute state: grant read failed", exc_info=True)
+            return None
+
+    async def _build_live_state_prefix(
+        self,
+        *,
+        guild_id: Optional[int],
+        user_id: int,
+        surface: str,
+        grants: Optional[List[Mapping[str, Any]]] = None,
+        grant_thread_id: Optional[int] = None,
+    ) -> str:
+        """The deterministic live-state block for one compute turn.
+
+        Every line is a fresh read of durable, non-secret state; a helper that
+        raises only omits its own line, so a database hiccup never kills a turn.
+        No SSH key, token or host secret is ever read or rendered here.
+        """
+        is_forum = surface == "forum"
+        lines = [STATE_PREFIX_HEADER]
+        if is_forum and grant_thread_id is not None:
+            lines.append(
+                f"Surface: Forum thread #{int(grant_thread_id)} "
+                "(public — never leak DM details or keys)"
+            )
+        else:
+            lines.append("Surface: DM (private)")
+
+        grant = await self._state_grant(guild_id, user_id, grants, grant_thread_id)
+        if isinstance(grant, Mapping):
+            title = _grant_title(grant)
+            lines.append(
+                f"Grant: #{grant.get('id')} ({grant.get('status') or 'unknown'}) — {title}"
+            )
+        else:
+            lines.append("Grant: none")
+
+        balance: Any = None
+        try:
+            balance = await self.service.check_balance(int(guild_id), int(user_id))
+        except Exception:  # noqa: BLE001
+            self.log.warning("ArtCompute state: balance read failed", exc_info=True)
+        if isinstance(balance, Mapping):
+            try:
+                remaining = float(balance.get("remaining_usd"))
+            except (TypeError, ValueError):
+                remaining = 0.0
+            hours_by_gpu = balance.get("hours_by_gpu")
+            hours_by_gpu = hours_by_gpu if isinstance(hours_by_gpu, Mapping) else {}
+            buckets = " / ".join(
+                f"~{_gpu_hours(hours_by_gpu, token)} {label}"
+                for token, label in _BALANCE_GPU_BUCKETS
+            )
+            auto = _usd_text(balance.get("auto_reup_headroom_usd_micros"))
+            lines.append(
+                f"Balance: ${remaining:,.2f} ({buckets}) | Auto re-up left: {auto}"
+            )
+
+        status: Any = None
+        try:
+            status = await self.service.machine_status(int(guild_id), int(user_id))
+        except Exception:  # noqa: BLE001
+            self.log.warning("ArtCompute state: machine read failed", exc_info=True)
+        if isinstance(status, Mapping) and status.get("active"):
+            label = status.get("gpu_label") or status.get("gpu_key") or "Machine"
+            line = f"Machine: {label}"
+            deadline = status.get("hard_deadline_at")
+            if deadline is not None:
+                line += f" — deadline {_fmt_dt(deadline)}"
+            lines.append(line)
+        else:
+            lines.append("Machine: None running")
+
+        if is_forum and grant_thread_id is not None and self.store is not None:
+            has_progress: Optional[bool] = None
+            try:
+                row = await self.store.get_latest_verified_delivery_update(
+                    int(guild_id), int(grant_thread_id), int(user_id)
+                )
+                has_progress = row is not None
+            except Exception:  # noqa: BLE001
+                self.log.warning(
+                    "ArtCompute state: verified-progress read failed", exc_info=True
+                )
+            if has_progress is not None:
+                lines.append(
+                    f"Verified progress in thread: {'yes' if has_progress else 'no'}"
+                )
+
+        return "\n".join(lines)
+
+    @staticmethod
+    def _compose_turn_message(
+        state_prefix: str, seed: Optional[str], content: str
+    ) -> str:
+        """Assemble one turn: live state, optional cold seed, then the message."""
+        parts = [state_prefix]
+        if seed:
+            parts.append(seed)
+        parts.append(STATE_PREFIX_SEPARATOR)
+        parts.append(content)
+        return "\n".join(parts)
+
+    async def _recent_thread_messages(self, channel: Any, message: Any) -> List[str]:
+        """Up to ``_SEED_HISTORY_KEEP`` recent thread lines, oldest first."""
+        history_fn = getattr(channel, "history", None)
+        if not callable(history_fn):
+            return []
+        collected: List[Any] = []
+        try:
+            kwargs: Dict[str, Any] = {"limit": _SEED_HISTORY_LIMIT}
+            if message is not None:
+                kwargs["before"] = message
+            async for item in history_fn(**kwargs):
+                collected.append(item)
+                if len(collected) >= _SEED_HISTORY_LIMIT:
+                    break
+        except Exception:  # noqa: BLE001
+            self.log.warning("ArtCompute cold-start history read failed", exc_info=True)
+            return []
+        lines: List[str] = []
+        # ``history`` yields newest-first; replay the newest slice oldest-first.
+        for item in reversed(collected[:_SEED_HISTORY_KEEP]):
+            text = _clip_seed_text(getattr(item, "content", ""))
+            if not text:
+                continue
+            lines.append(f"- {self._seed_author_label(item)}: {text}")
+        return lines
+
+    @staticmethod
+    def _seed_author_label(item: Any) -> str:
+        author = getattr(item, "author", None)
+        name = (
+            getattr(author, "display_name", None)
+            or getattr(author, "name", None)
+            or "unknown"
+        )
+        return f"{name} (bot)" if getattr(author, "bot", False) else str(name)
+
+    async def _build_forum_seed(
+        self, guild_id: Optional[int], thread_id: int, message: Any, channel: Any
+    ) -> Optional[str]:
+        """Cold-start context for a forum thread: brief + recent messages.
+
+        Injected only on the first turn of a conversation (or after a restart).
+        Every read is best-effort: a missing brief or an unavailable history
+        yields a smaller — never broken — seed.
+        """
+        brief = ""
+        if self.store is not None and guild_id is not None:
+            try:
+                grant = await self.store.get_modal_grant_by_thread(
+                    int(guild_id), int(thread_id)
+                )
+            except Exception:  # noqa: BLE001
+                grant = None
+            if isinstance(grant, Mapping):
+                brief = str(grant.get("thread_content") or "").strip()
+
+        lines: List[str] = ["[Project Brief & Recent Thread Context]"]
+        if brief:
+            lines.append(brief[:_SEED_BRIEF_CHARS])
+        history = await self._recent_thread_messages(channel, message)
+        if history:
+            lines.append("Recent thread messages (oldest first):")
+            lines.extend(history)
+        if len(lines) == 1:
+            return None
+        return "\n".join(lines)
+
     async def _dm_agent_turn(
         self,
         message: discord.Message,
@@ -1112,6 +1507,23 @@ class ComputeCog(commands.Cog):
         if agent is None:
             await self._post_channel(message.channel, _COMPUTE_AGENT_UNAVAILABLE)
             return True
+
+        # Surface-isolated history key: a DM never shares a conversation with
+        # any public thread, and two threads never share one either. The
+        # positive Discord id still travels as ``requester_id`` for authz.
+        conversation_key = -abs(int(user_id))
+        content = str(getattr(message, "content", "") or "").strip()
+        try:
+            state_prefix = await self._build_live_state_prefix(
+                guild_id=guild_id,
+                user_id=int(user_id),
+                surface="dm",
+                grants=grants,
+            )
+        except Exception:  # noqa: BLE001 - a state read must never block a turn
+            self.log.warning("ArtCompute DM state prefix failed", exc_info=True)
+            state_prefix = STATE_PREFIX_HEADER
+        user_message = self._compose_turn_message(state_prefix, None, content)
 
         context = self._compute_context(
             source="dm",
@@ -1126,9 +1538,9 @@ class ComputeCog(commands.Cog):
         async with lock:
             try:
                 await agent.chat(
-                    user_id=user_id,
-                    user_message=str(getattr(message, "content", "") or "").strip(),
-                    requester_id=user_id,
+                    user_id=conversation_key,
+                    user_message=user_message,
+                    requester_id=int(user_id),
                     channel_context=context,
                     channel=message.channel,
                 )
@@ -1146,9 +1558,12 @@ class ComputeCog(commands.Cog):
     ) -> Any:
         """Run one compute turn for a public grant thread.
 
-        Returns the ``AdminChatResult`` (so the caller can post an admin re-up
-        view from ``result.actions``), or ``None`` when the agent or service is
-        unavailable. Never raises.
+        The conversation key is the thread id, so every thread keeps its own
+        history and the public thread never reads the applicant's private DM;
+        ``requester_id`` stays the applicant's real Discord id. On the first
+        turn — or after a restart — the project brief and recent thread
+        messages are seeded once. Returns the ``AdminChatResult`` or ``None``;
+        never raises.
         """
         agent = self._admin_chat_agent()
         if agent is None or self.service is None:
@@ -1163,10 +1578,30 @@ class ComputeCog(commands.Cog):
         if not applicant_id:
             return None
 
+        guild_id = self._resolve_guild_id()
+        thread_key = int(grant_thread_id)
+        content = str(getattr(message, "content", "") or "").strip()
+
+        try:
+            state_prefix = await self._build_live_state_prefix(
+                guild_id=guild_id,
+                user_id=applicant_id,
+                surface="forum",
+                grant_thread_id=thread_key,
+            )
+        except Exception:  # noqa: BLE001 - a state read must never block a turn
+            self.log.warning("ArtCompute forum state prefix failed", exc_info=True)
+            state_prefix = STATE_PREFIX_HEADER
+
+        seed: Optional[str] = None
+        if _conversation_is_cold(agent, thread_key):
+            seed = await self._build_forum_seed(guild_id, thread_key, message, channel)
+        user_message = self._compose_turn_message(state_prefix, seed, content)
+
         user = await self._resolve_user(applicant_id)
         context = self._compute_context(
             source="forum",
-            guild_id=self._resolve_guild_id(),
+            guild_id=guild_id,
             channel_id=int(getattr(channel, "id", 0) or 0),
             message_id=int(getattr(message, "id", 0) or 0),
             grant_thread_id=grant_thread_id,
@@ -1177,8 +1612,8 @@ class ComputeCog(commands.Cog):
         async with lock:
             try:
                 return await agent.chat(
-                    user_id=applicant_id,
-                    user_message=str(getattr(message, "content", "") or "").strip(),
+                    user_id=thread_key,
+                    user_message=user_message,
                     requester_id=applicant_id,
                     channel_context=context,
                     channel=channel,
