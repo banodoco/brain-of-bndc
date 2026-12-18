@@ -58,6 +58,18 @@ def _install_llm_stub() -> None:
     deepseek_client_module.DeepSeekClient = DeepSeekClient
     sys.modules["src.common.llm.deepseek_client"] = deepseek_client_module
 
+    # Load the *real* shared billing breaker (pure stdlib) so features that
+    # pause on a 402 keep working even though the package above is stubbed.
+    if "src.common.llm.billing_breaker" not in sys.modules:
+        billing_spec = importlib.util.spec_from_file_location(
+            "src.common.llm.billing_breaker",
+            REPO_ROOT / "src" / "common" / "llm" / "billing_breaker.py",
+        )
+        billing_module = importlib.util.module_from_spec(billing_spec)
+        sys.modules["src.common.llm.billing_breaker"] = billing_module
+        billing_spec.loader.exec_module(billing_module)
+        llm_module.billing_breaker = billing_module
+
 
 def _install_tweepy_stub() -> None:
     if "tweepy" in sys.modules:

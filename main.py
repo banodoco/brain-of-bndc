@@ -88,6 +88,84 @@ def _bind_cap_breach_dm(bot, logger):
 
     return _notify
 
+
+def _modal_package_available() -> bool:
+    """True when the ``modal`` SDK is importable — without importing it."""
+    import importlib.util
+
+    try:
+        return importlib.util.find_spec("modal") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _modal_credentials_available() -> tuple[bool, str]:
+    """Side-effect-free check for usable Modal credentials.
+
+    Only ``MODAL_TOKEN_ID``/``MODAL_TOKEN_SECRET`` or an on-disk Modal config
+    (``MODAL_CONFIG_PATH`` / ``~/.modal.toml``) count. The Modal SDK is never
+    imported here, and no token *value* is ever put into the returned detail.
+    """
+    if os.getenv("MODAL_TOKEN_ID") and os.getenv("MODAL_TOKEN_SECRET"):
+        return True, "MODAL_TOKEN_ID/MODAL_TOKEN_SECRET"
+
+    config_path = os.getenv("MODAL_CONFIG_PATH") or os.path.expanduser("~/.modal.toml")
+    if os.path.isfile(config_path):
+        profile = os.getenv("MODAL_PROFILE")
+        detail = f"Modal config {config_path}"
+        if profile:
+            detail += f" (profile {profile})"
+        return True, detail
+
+    return False, (
+        "no MODAL_TOKEN_ID/MODAL_TOKEN_SECRET and no Modal config at "
+        f"{config_path}"
+    )
+
+
+def _build_compute_service(bot, logger):
+    """Build the shared ``ComputeService``, or ``None`` when Modal is absent.
+
+    Mirrors the PaymentService block below: a missing SDK or missing credentials
+    disables only the *compute* subsystem, never bot boot. The service is built
+    whenever Modal is reachable regardless of ``COMPUTE_ADMISSIONS_ENABLED`` —
+    stop, kill, rescue, metering and settlement must keep working while new
+    admissions are paused.
+    """
+    creds_ok, creds_detail = _modal_credentials_available()
+    if not creds_ok:
+        logger.warning(
+            "ComputeService not initialized (Modal credentials missing): %s. "
+            "ArtCompute compute grants are disabled until this is configured.",
+            creds_detail,
+        )
+        return None
+
+    if not _modal_package_available():
+        logger.warning(
+            "ComputeService not initialized: the 'modal' package is not installed. "
+            "Install requirements.txt (modal>=1.7.1) to enable ArtCompute compute grants."
+        )
+        return None
+
+    try:
+        from src.features.compute.compute_store import ComputeStore
+        from src.features.compute.modal_provider import ModalComputeProvider
+        from src.features.compute.service import ComputeService
+
+        store = ComputeStore(bot.db_handler)
+        provider = ModalComputeProvider()
+        service = ComputeService(store, provider, logger=logger)
+        logger.info("ComputeService initialized (Modal credentials via %s).", creds_detail)
+        return service
+    except Exception as e:
+        logger.error(
+            f"Failed to initialize compute subsystem (compute disabled): {e}",
+            exc_info=True,
+        )
+        return None
+
+
 async def main_async(args):
     logger = setup_logging(dev_mode=args.dev)
     
@@ -208,6 +286,11 @@ async def main_async(args):
             bot.payment_service = None
             logger.error(f"Failed to initialize payment subsystem (payments disabled): {e}")
 
+        # 1b. Compute Service (ArtCompute Modal GPU grants). Shared instance —
+        # assigned before GrantsCog and ComputeCog load so both read the exact
+        # same service. Modal being unreachable disables only compute, never boot.
+        bot.compute_service = _build_compute_service(bot, logger)
+
         # 2. Claude Client
         claude_client_instance = ClaudeClient()
         bot.claude_client = claude_client_instance
@@ -295,6 +378,15 @@ async def main_async(args):
             await bot.add_cog(GrantsCog(bot))
         except Exception as e:
             logger.warning(f"Failed to load GrantsCog (skipping): {e}")
+        if getattr(bot, 'compute_service', None) is not None:
+            try:
+                from src.features.compute.compute_cog import ComputeCog
+                await bot.add_cog(ComputeCog(bot, bot.compute_service))
+                logger.info("ComputeCog loaded.")
+            except Exception as e:
+                logger.warning(f"Failed to load ComputeCog (skipping): {e}")
+        else:
+            logger.warning("Skipping ComputeCog: ComputeService unavailable.")
         try:
             from src.features.support.support_cog import SupportCog
             await bot.add_cog(SupportCog(bot))
