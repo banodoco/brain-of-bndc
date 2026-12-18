@@ -27,7 +27,9 @@ from unittest.mock import AsyncMock, MagicMock
 import discord
 import pytest
 
+from src.features.compute import catalog
 from src.features.compute.compute_cog import (
+    AVAILABLE_GPUS_LINE,
     STATE_PREFIX_HEADER,
     STATE_PREFIX_SEPARATOR,
     ComputeCog,
@@ -231,8 +233,9 @@ def test_dm_turn_prefixes_live_state_and_reflects_a_start_on_the_next_turn():
     assert first.startswith(STATE_PREFIX_HEADER)
     assert "Surface: DM (private)" in first
     assert "Grant: #5 (active) — L40S" in first
-    assert "Balance: $12.34 (~4.7h L40S / ~3.2h A100 / ~2.0h H100)" in first
-    assert "Auto re-up left: $3.00" in first
+    assert "Balance: $12.34 | Auto re-up left: $3.00" in first
+    assert "Hours left: ~4.7h L40S / ~3.2h A100_80GB / ~2.0h H100" in first
+    assert "Available GPUs: T4 $0.86/h" in first
     assert "Machine: None running" in first
     # DM turns never carry the forum-only verified-progress line.
     assert "Verified progress in thread" not in first
@@ -716,9 +719,49 @@ def test_identical_state_produces_a_byte_identical_block():
         STATE_PREFIX_HEADER,
         "Surface: DM (private)",
         "Grant: #5 (active) — L40S",
-        "Balance: $12.34 (~4.7h L40S / ~3.2h A100 / ~2.0h H100) | Auto re-up left: $1.00",
+        "Balance: $12.34 | Auto re-up left: $1.00",
+        "Hours left: ~4.7h L40S / ~3.2h A100_80GB / ~2.0h H100",
+        AVAILABLE_GPUS_LINE,
         "Machine: L40S (48 GB) — deadline 2026-01-01 12:00 UTC",
     ]
+
+
+def test_live_state_block_advertises_every_catalog_gpu():
+    """The agent must always see all launch SKUs — even before a balance read."""
+    agent = _RecordingAgent()
+    store = _StateStore(grants=[ACTIVE_GRANT])
+    cog, _, _ = _cog(agent=agent, store=store, service=_StateService(store))
+
+    prefix = asyncio.run(
+        cog._build_live_state_prefix(
+            guild_id=GUILD_ID, user_id=GRANTEE_ID, surface="dm", grants=[ACTIVE_GRANT]
+        )
+    )
+
+    available = next(
+        line for line in prefix.splitlines() if line.startswith("Available GPUs:")
+    )
+    for spec in catalog.list_enabled_gpus():
+        if spec.is_rescue:
+            continue
+        assert f"{spec.key} ${spec.rate_usd_per_hour:.2f}/h" in available
+    # The unmetered rescue SKU is never offered to the model, and the list runs
+    # cheapest-first so the block reads identically on every turn.
+    assert "RESCUE_CPU" not in available
+    assert available.index("T4 ") < available.index("B200 ")
+
+
+def test_hours_left_line_covers_every_gpu_the_balance_knows():
+    hours = {
+        spec.key: 10.0 for spec in catalog.list_enabled_gpus() if not spec.is_rescue
+    }
+    text = ComputeCog._balance_text({"remaining_usd": 100.0, "hours_by_gpu": hours})
+
+    for key in hours:
+        assert f"`{key}`" in text
+    assert "RESCUE_CPU" not in text
+    # Catalog order (cheapest first) so the table is stable and scannable.
+    assert text.index("`T4`") < text.index("`B200`")
 
 
 def test_latest_grant_falls_back_to_grant_history_when_the_store_lacks_the_helper():

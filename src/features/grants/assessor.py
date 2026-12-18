@@ -14,7 +14,12 @@ logger = logging.getLogger('DiscordBot')
 
 DEFAULT_GRANTS_MAX_TOKENS = 4096
 MIN_GRANTS_MAX_TOKENS = 512
-MODAL_GRANT_GPU_TYPES = ("L40S", "A100_80GB", "H100")
+#: Every launch SKU the assessor may recommend, derived from the compute
+#: catalog so a newly added GPU is recommendable the moment it ships. The
+#: zero-rate CPU rescue SKU is never a recommendation: it is not a funded GPU.
+MODAL_GRANT_GPU_TYPES = tuple(
+    spec.key for spec in compute_catalog.list_enabled_gpus() if not spec.is_rescue
+)
 
 #: Auto-approval ceiling for one initial Modal compute grant, in USD. Matches
 #: the pilot budget: a $75 grant is the most the bot funds without a human.
@@ -28,7 +33,7 @@ This deployment issues Modal compute grants, not SOL payouts. An approved applic
 
 Allowed `gpu_type` values are exactly: {modal_gpus}. Recommend one from the project's VRAM and throughput needs.
 Allowed `recommended_hours` are {modal_min_hours} to {modal_max_hours}. First-time applicants (no prior funded grant) are capped at {modal_first_timer_hours} hours; returning grantees may be recommended more, up to {modal_max_hours}.
-Pilot sizing, enforced mechanically on top of your verdict: an `approved` decision is auto-approved only while its priced credit is at most ${modal_auto_usd:.0f} — 10-28h L40S, 10-19h A100_80GB, or 10-12h H100. Larger legitimate asks (up to {modal_max_hours} hours) return `needs_review` with your gpu_type and recommended_hours so a human admin decides; never shrink a request you believe is merited just to fit the auto-approval ceiling.
+Pilot sizing, enforced mechanically on top of your verdict: an `approved` decision is auto-approved only while its priced credit is at most ${modal_auto_usd:.0f} — {modal_auto_ranges}. Larger legitimate asks (up to {modal_max_hours} hours) return `needs_review` with your gpu_type and recommended_hours so a human admin decides; never shrink a request you believe is merited just to fit the auto-approval ceiling.
 Credit is metered against real Modal usage at the catalog rate. A grant whose credit runs out becomes `depleted`, and the grantee can request a re-up in their public thread.
 After approval the grantee starts a machine by DMing the bot `start <gpu>` or by @mentioning the bot in their grant thread, e.g. `@bot start H100` or `@bot re-up 20`.
 The approval criteria, merit assessment, and first-timer 'start small' rules above still apply."""
@@ -190,12 +195,44 @@ Use "needs_review" for a specific unresolved concern that merits a human decisio
 Use "spam" for posts that are clearly not real applications — e.g. test posts, gibberish, jokes, off-topic messages, or obvious low-effort spam. These threads will be silently deleted."""
 
 
+def _modal_auto_approval_ranges(cap_usd: float) -> str:
+    """Per-GPU hour ranges that still auto-approve under ``cap_usd``.
+
+    Derived from the catalog so the pilot copy can never drift from the money
+    maths: each range starts at the catalog minimum and ends at the largest
+    whole number of hours whose priced credit fits the cap. A GPU whose
+    *minimum* grant already exceeds the cap (B200 on the $75 pilot ceiling) is
+    called out as admin-only rather than implying an auto-approval that can
+    never happen.
+    """
+    auto: list[str] = []
+    manual: list[str] = []
+    for spec in compute_catalog.list_enabled_gpus():
+        if spec.is_rescue:
+            continue
+        max_hours = min(
+            int(cap_usd // spec.rate_usd_per_hour), compute_catalog.MAX_GRANT_HOURS
+        )
+        if max_hours >= compute_catalog.MIN_GRANT_HOURS:
+            auto.append(f'{compute_catalog.MIN_GRANT_HOURS}-{max_hours}h {spec.key}')
+        else:
+            cheapest = spec.rate_usd_per_hour * compute_catalog.MIN_GRANT_HOURS
+            manual.append(
+                f'{spec.key} (a {compute_catalog.MIN_GRANT_HOURS}h grant is ${cheapest:,.2f})'
+            )
+    text = ', '.join(auto)
+    if manual:
+        joiner = '; always reviewed by a human admin: ' if text else 'Always reviewed by a human admin: '
+        text += joiner + ', '.join(manual)
+    return text
+
+
 def _modal_gpu_info() -> str:
     """GPU list for the Modal launch catalog (no SOL fee buffer framing)."""
     return '\n'.join(
         f'- {spec.key}: ${spec.rate_usd_per_hour:.2f}/hr ({spec.vram_gb} GB VRAM)'
         for spec in compute_catalog.list_enabled_gpus()
-        if spec.key in MODAL_GRANT_GPU_TYPES
+        if not spec.is_rescue
     )
 
 
@@ -211,12 +248,14 @@ def _build_system_prompt(server_config=None, guild_id: Optional[int] = None, *,
     )
     prompt = _fill_prompt_template(prompt, gpu_info)
     if modal_mode:
+        cap_usd = compute_max_initial_grant_usd()
         prompt += "\n\n" + MODAL_GRANT_MODE_INSTRUCTIONS.format(
             modal_gpus=', '.join(MODAL_GRANT_GPU_TYPES),
             modal_min_hours=compute_catalog.MIN_GRANT_HOURS,
             modal_max_hours=compute_catalog.MAX_GRANT_HOURS,
             modal_first_timer_hours=compute_catalog.FIRST_TIMER_MAX_HOURS,
-            modal_auto_usd=compute_max_initial_grant_usd(),
+            modal_auto_usd=cap_usd,
+            modal_auto_ranges=_modal_auto_approval_ranges(cap_usd),
         )
     return prompt
 

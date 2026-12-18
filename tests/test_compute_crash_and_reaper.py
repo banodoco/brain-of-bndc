@@ -31,6 +31,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from src.common.llm import billing_breaker
+from src.features.compute import catalog
 from src.features.compute import service as compute_service
 from src.features.compute.keys import EphemeralKeypair, fingerprint_public_key
 from src.features.compute.metering import ComputeReconciler, TERMINATION_PREEMPTED
@@ -643,6 +644,34 @@ async def test_flag_off_still_sets_keys_reads_balance_and_status():
 
     status = await service.machine_status(GUILD, USER)
     assert status == {"ok": True, "active": False}
+
+
+async def test_check_balance_quotes_hours_on_every_catalog_gpu():
+    """``hours_by_gpu`` is derived from the catalog — all metered SKUs, no rescue."""
+    store = FakeStore()
+    store.accounts[(GUILD, USER)] = {"ssh_public_key": None, "banned_at": None}
+    store.grants[(GUILD, USER)] = [
+        {
+            "id": GRANT_ID,
+            "status": "active",
+            "initial_credit_usd_micros": 100_000_000,
+            "auto_reup_used_usd_micros": 0,
+            "admin_reup_used_usd_micros": 0,
+            "compute_spent_usd_micros": 0,
+        }
+    ]
+    store.sessions_by_user[(GUILD, USER)] = None
+    service = make_service(store, FakeProvider())
+
+    balance = await service.check_balance(GUILD, USER)
+
+    expected = [spec.key for spec in catalog.list_enabled_gpus() if not spec.is_rescue]
+    assert len(expected) == 10
+    assert list(balance["hours_by_gpu"]) == expected
+    assert "RESCUE_CPU" not in balance["hours_by_gpu"]
+    for key in expected:
+        rate = catalog.get_gpu_spec(key).rate_usd_per_hour
+        assert balance["hours_by_gpu"][key] == pytest.approx(100.0 / rate, rel=1e-6)
 
 
 async def test_flag_off_still_rotates_credentials(monkeypatch):
@@ -1336,6 +1365,38 @@ async def test_modal_provider_pins_lookups_to_the_environment_but_not_sandboxes(
     assert create_kwargs["tags"]["artcompute"] == "true"
 
 
+async def test_provider_forwards_every_catalog_sku_to_modal(monkeypatch):
+    """Each SKU reaches Modal with the exact name/CPU/RAM the catalog declares."""
+    from src.features.compute.modal_provider import ModalComputeProvider
+
+    monkeypatch.delenv("MODAL_ENVIRONMENT", raising=False)
+    monkeypatch.delenv("ARTCOMPUTE_ALLOW_MAIN_ENV", raising=False)
+
+    checked: list[str] = []
+    for spec in catalog.list_enabled_gpus():
+        if spec.is_rescue:
+            continue
+        recorder = _ModalRecorder()
+        provider = ModalComputeProvider()
+        provider._import_modal = lambda: _recording_modal(recorder)  # type: ignore[method-assign]
+        await provider.create_sandbox(
+            spec,
+            sandbox_name="ac-sku",
+            volume_name="vol-sku",
+            public_key=TEST_PUBKEY,
+            timeout_seconds=600,
+            tags={},
+            is_rescue=False,
+        )
+        kwargs = recorder.kwargs_for("Sandbox.create.aio")[0]
+        assert kwargs["gpu"] == spec.modal_gpu
+        assert kwargs["cpu"] == spec.cpu_bounds
+        assert kwargs["memory"] == spec.memory_bounds
+        checked.append(spec.key)
+
+    assert checked == [s.key for s in catalog.list_enabled_gpus() if not s.is_rescue]
+
+
 def test_build_compute_images_refuses_main_and_defaults_to_artcompute(capsys):
     """The image publisher is a second entry point into the same environment."""
     from conftest import load_module_from_repo
@@ -1762,6 +1823,34 @@ async def test_slash_start_reports_successful_dm_delivery():
     text = interaction.followup.send.await_args.args[0]
     assert "sent to you by DM" in text
     assert "couldn't DM" not in text
+
+
+def test_slash_start_advertises_every_catalog_gpu():
+    """``/compute start`` offers all 10 SKUs — well inside Discord's 25-choice cap."""
+    from src.features.compute.compute_cog import ComputeCog
+
+    choices = [c.value for c in ComputeCog.compute_start._params["gpu"].choices]
+    expected = [spec.key for spec in catalog.list_enabled_gpus() if not spec.is_rescue]
+    assert choices == expected
+    assert "RESCUE_CPU" not in choices
+    assert len(choices) <= 25
+
+
+async def test_slash_start_passes_a_top_sku_through_to_the_service():
+    cog = _make_compute_cog()
+    cog.deliver_start_result = AsyncMock(return_value=True)
+    started: list[str] = []
+
+    async def _start(guild_id, grant_id, user_id, gpu_key, *, can_dm=True):
+        started.append(gpu_key)
+        return _CogResult()
+
+    cog.service.start_machine = _start
+    interaction = _cog_interaction()
+
+    await type(cog).compute_start.callback(cog, interaction, SimpleNamespace(value="B200"))
+
+    assert started == ["B200"]
 
 
 async def test_slash_rescue_reports_failed_dm_delivery():

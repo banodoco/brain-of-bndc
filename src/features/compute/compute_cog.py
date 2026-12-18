@@ -99,7 +99,7 @@ _COMPUTE_AGENT_ERROR = (
 )
 
 _START_COMMAND_RE = re.compile(
-    r"^start(?:\s+(?:gpu\s+)?(?P<gpu>[A-Za-z0-9_\-]+))?\s*$", re.IGNORECASE
+    r"^start(?:\s+(?:gpu\s+)?(?P<gpu>.+?))?\s*$", re.IGNORECASE
 )
 _SET_KEY_COMMAND_RE = re.compile(
     r"^set\s+(?:my\s+)?ssh\s+key\s+(?P<key>\S.*)$", re.IGNORECASE | re.DOTALL
@@ -148,7 +148,8 @@ def _parse_dm_command(content: str) -> Tuple[Optional[str], Optional[str]]:
     """Parse a deterministic grantee DM command.
 
     Returns ``(command, argument)``; ``(None, None)`` means "not a command", so
-    the caller routes the message to the agent turn.
+    the caller routes the message to the agent turn. GPU names may be a single
+    token or a familiar multi-word spelling (``start a100 80gb``).
     """
     text = " ".join(str(content or "").split()).strip()
     if not text:
@@ -164,37 +165,28 @@ def _parse_dm_command(content: str) -> Tuple[Optional[str], Optional[str]]:
 
     match = _START_COMMAND_RE.match(text)
     if match:
-        gpu = match.group("gpu")
-        return "start", gpu.strip() if gpu else None
+        gpu = (match.group("gpu") or "").strip()
+        # A single token is always a (possibly wrong) GPU choice: answer with the
+        # menu rather than the model. A multi-word phrase is a start command only
+        # when it names a real SKU (`start a100 80gb`, `start rtx pro 6000`), so
+        # ordinary prose like "start a fresh run" still reaches the agent.
+        if gpu and " " in gpu and catalog.resolve_gpu_key(gpu) is None:
+            return None, None
+        return "start", gpu or None
 
     return None, None
-
-
-def _fold_gpu_token(value: object) -> str:
-    """Fold ``A100-80GB``, ``a100 80gb`` and ``A100_80GB`` onto one token."""
-    return re.sub(r"[^0-9a-z]+", "", str(value or "").strip().lower())
-
-
-#: Friendly spellings artists actually type, on top of every catalog key.
-_GPU_ALIASES: Dict[str, str] = {_fold_gpu_token(key): key for key in LAUNCH_GPU_TYPES}
-_GPU_ALIASES.update(
-    {
-        "a100": "A100_80GB",  # artists routinely drop the memory suffix
-        "a10080": "A100_80GB",
-        "h10080": "H100",
-        "h10080gb": "H100",
-        "l40": "L40S",
-    }
-)
 
 
 def _canonical_gpu_key(value: Optional[str]) -> Optional[str]:
     """Map a friendly, case-insensitive GPU token onto its catalog key.
 
-    Only known launch SKUs and their documented spellings ever resolve, so an
-    arbitrary string can never be smuggled through to the service.
+    Thin wrapper over :func:`catalog.resolve_gpu_key`: the catalog owns the
+    alias table, so the DM fast-path, the slash commands and the LLM tools can
+    never disagree about what ``a100`` or ``rtx6000`` means. Only known launch
+    SKUs and their documented spellings resolve, so an arbitrary string can
+    never be smuggled through to the service.
     """
-    return _GPU_ALIASES.get(_fold_gpu_token(value)) if value else None
+    return catalog.resolve_gpu_key(value) if value else None
 
 
 def _gpu_key(session: Mapping[str, Any]) -> Optional[str]:
@@ -256,11 +248,13 @@ _SEED_HISTORY_LIMIT = 10
 _SEED_HISTORY_KEEP = 8
 _SEED_MESSAGE_CHARS = 400
 
-#: GPU buckets rendered on the balance line, in a fixed order.
-_BALANCE_GPU_BUCKETS: Tuple[Tuple[str, str], ...] = (
-    ("l40", "L40S"),
-    ("a100", "A100"),
-    ("h100", "H100"),
+#: Every mounted launch SKU with its all-in $/hr, rendered once from the catalog
+#: (cheapest first). Injected on every turn so the agent always knows exactly
+#: which GPUs it can spin up — the list is static, so it is built only once.
+AVAILABLE_GPUS_LINE = "Available GPUs: " + ", ".join(
+    f"{spec.key} ${spec.rate_usd_per_hour:.2f}/h"
+    for spec in catalog.list_enabled_gpus()
+    if not spec.is_rescue
 )
 
 
@@ -298,13 +292,23 @@ def _hours_text(hours: object) -> str:
         return "n/a"
 
 
-def _gpu_hours(hours_by_gpu: Mapping[str, Any], token: str) -> str:
-    """Hours figure for the first catalog key whose name contains ``token``."""
-    needle = token.lower()
-    for key, value in hours_by_gpu.items():
-        if needle in str(key).lower():
-            return _hours_text(value)
-    return "n/a"
+def _gpu_hours(hours_by_gpu: Mapping[str, Any], key: str) -> str:
+    """Hours figure for catalog ``key`` (``"4.7h"``), or ``n/a`` when absent."""
+    return _hours_text(hours_by_gpu.get(key))
+
+
+def _hours_left_line(hours_by_gpu: Mapping[str, Any]) -> str:
+    """``~4.7h L40S / ~3.2h A100_80GB / …`` for every enabled SKU we know.
+
+    Iterates the catalog, so a newly added GPU appears the moment it is
+    installed; a SKU the balance omits (a partial read, or a rescue-only key)
+    is simply left out rather than rendered as a bogus ``n/a``.
+    """
+    return " / ".join(
+        f"~{_gpu_hours(hours_by_gpu, spec.key)} {spec.key}"
+        for spec in catalog.list_enabled_gpus()
+        if not spec.is_rescue and spec.key in hours_by_gpu
+    )
 
 
 def _conversation_registry(agent: Any) -> Optional[MutableMapping[Any, Any]]:
@@ -1375,14 +1379,14 @@ class ComputeCog(commands.Cog):
                 remaining = 0.0
             hours_by_gpu = balance.get("hours_by_gpu")
             hours_by_gpu = hours_by_gpu if isinstance(hours_by_gpu, Mapping) else {}
-            buckets = " / ".join(
-                f"~{_gpu_hours(hours_by_gpu, token)} {label}"
-                for token, label in _BALANCE_GPU_BUCKETS
-            )
             auto = _usd_text(balance.get("auto_reup_headroom_usd_micros"))
-            lines.append(
-                f"Balance: ${remaining:,.2f} ({buckets}) | Auto re-up left: {auto}"
-            )
+            lines.append(f"Balance: ${remaining:,.2f} | Auto re-up left: {auto}")
+            hours_left = _hours_left_line(hours_by_gpu)
+            if hours_left:
+                lines.append(f"Hours left: {hours_left}")
+        # The agent must always know every SKU it can spin up — even before a
+        # balance or grant read has succeeded.
+        lines.append(AVAILABLE_GPUS_LINE)
 
         status: Any = None
         try:
@@ -1734,15 +1738,22 @@ class ComputeCog(commands.Cog):
         except (TypeError, ValueError):
             remaining = 0.0
         lines = [f"💰 Credit left: **${remaining:,.2f}**"]
-        hours_by_gpu = data.get("hours_by_gpu") or {}
-        if isinstance(hours_by_gpu, Mapping):
-            for key, hours in hours_by_gpu.items():
-                if hours is None:
-                    continue
-                try:
-                    lines.append(f"• `{key}`: ~{float(hours):.2f}h")
-                except (TypeError, ValueError):
-                    continue
+        hours_by_gpu = data.get("hours_by_gpu")
+        hours_by_gpu = hours_by_gpu if isinstance(hours_by_gpu, Mapping) else {}
+        # Catalog order (cheapest first) so the table reads the same every time;
+        # a SKU the balance omits is dropped rather than shown as a blank row.
+        for spec in catalog.list_enabled_gpus():
+            if spec.is_rescue:
+                continue
+            hours = hours_by_gpu.get(spec.key)
+            if hours is None:
+                continue
+            try:
+                lines.append(
+                    f"• `{spec.key}`: ~{float(hours):.2f}h — ${spec.rate_usd_per_hour:.2f}/h"
+                )
+            except (TypeError, ValueError):
+                continue
         if data.get("banned"):
             lines.append("⚠️ This account is banned from compute — contact an admin.")
         if data.get("admissions_enabled") is False:
